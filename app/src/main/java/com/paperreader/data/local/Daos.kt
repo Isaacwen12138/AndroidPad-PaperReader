@@ -1,0 +1,161 @@
+package com.paperreader.data.local
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import androidx.room.RawQuery
+import androidx.sqlite.db.SimpleSQLiteQuery
+import androidx.sqlite.db.SupportSQLiteQuery
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface DocumentDao {
+    @Query("SELECT * FROM documents ORDER BY updatedAt DESC")
+    fun observeAll(): Flow<List<DocumentEntity>>
+
+    @Query("SELECT * FROM documents WHERE docHash = :docHash LIMIT 1")
+    fun observeByHash(docHash: String): Flow<DocumentEntity?>
+
+    @Query("SELECT * FROM documents WHERE docHash = :docHash LIMIT 1")
+    suspend fun getByHash(docHash: String): DocumentEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(document: DocumentEntity)
+
+    @Query("UPDATE documents SET parseStatus = :status, mineruTaskId = :taskId, updatedAt = :updatedAt WHERE docHash = :docHash")
+    suspend fun updateParseStatus(docHash: String, status: String, taskId: String?, updatedAt: Long)
+
+    @Query("UPDATE documents SET glossaryJson = :glossaryJson, updatedAt = :updatedAt WHERE docHash = :docHash")
+    suspend fun updateGlossary(docHash: String, glossaryJson: String, updatedAt: Long)
+
+    @Query("UPDATE documents SET lastReadPage = :pageIdx, updatedAt = :updatedAt WHERE docHash = :docHash")
+    suspend fun updateLastReadPage(docHash: String, pageIdx: Int, updatedAt: Long)
+
+    @Query("DELETE FROM documents WHERE docHash = :docHash")
+    suspend fun deleteByHash(docHash: String)
+}
+
+@Dao
+interface PaperBlockDao {
+    @Query("SELECT * FROM paper_blocks WHERE docHash = :docHash AND pageIdx = :pageIdx ORDER BY orderIdx ASC")
+    fun observePageBlocks(docHash: String, pageIdx: Int): Flow<List<PaperBlockEntity>>
+
+    @Query("SELECT * FROM paper_blocks WHERE docHash = :docHash AND pageIdx = :pageIdx ORDER BY orderIdx ASC")
+    suspend fun getPageBlocks(docHash: String, pageIdx: Int): List<PaperBlockEntity>
+
+    @Query("SELECT * FROM paper_blocks WHERE docHash = :docHash AND pageIdx BETWEEN :startPage AND :endPage ORDER BY pageIdx ASC, orderIdx ASC")
+    suspend fun getBlocksInPageRange(docHash: String, startPage: Int, endPage: Int): List<PaperBlockEntity>
+
+    @Query("SELECT * FROM paper_blocks WHERE docHash = :docHash ORDER BY pageIdx ASC, orderIdx ASC")
+    suspend fun getAllBlocks(docHash: String): List<PaperBlockEntity>
+
+    @Query("SELECT * FROM paper_blocks WHERE docHash = :docHash AND type = 'title' ORDER BY pageIdx ASC, orderIdx ASC")
+    suspend fun getTitleBlocks(docHash: String): List<PaperBlockEntity>
+
+    @Query("SELECT * FROM paper_blocks WHERE blockId = :blockId LIMIT 1")
+    suspend fun getById(blockId: String): PaperBlockEntity?
+
+    @Query("SELECT * FROM paper_blocks WHERE blockId IN (:blockIds)")
+    suspend fun getByIds(blockIds: List<String>): List<PaperBlockEntity>
+
+    @Query("SELECT COUNT(*) FROM paper_blocks WHERE docHash = :docHash")
+    suspend fun countForDoc(docHash: String): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(blocks: List<PaperBlockEntity>)
+
+    @Query("UPDATE paper_blocks SET translatedContent = :translatedContent WHERE blockId = :blockId")
+    suspend fun updateTranslation(blockId: String, translatedContent: String)
+
+    @Query("DELETE FROM paper_blocks WHERE docHash = :docHash")
+    suspend fun deleteForDoc(docHash: String)
+
+    @RawQuery
+    suspend fun rawSearchBlocks(query: SupportSQLiteQuery): List<PaperBlockEntity>
+
+    @Query(
+        """
+        SELECT * FROM paper_blocks
+        WHERE docHash = :docHash
+          AND (rawContent LIKE '%' || :keyword || '%' OR COALESCE(translatedContent, '') LIKE '%' || :keyword || '%')
+        ORDER BY pageIdx ASC, orderIdx ASC
+        LIMIT :limit
+        """
+    )
+    suspend fun fallbackLikeSearch(docHash: String, keyword: String, limit: Int): List<PaperBlockEntity>
+}
+
+suspend fun PaperBlockDao.searchFullText(
+    docHash: String,
+    rawQuery: String,
+    limit: Int = 12
+): List<PaperBlockEntity> {
+    val cleanedTokens = rawQuery
+        .trim()
+        .split(Regex("\\s+"))
+        .map { it.replace("\"", "").trim() }
+        .filter { it.isNotEmpty() }
+
+    if (cleanedTokens.isEmpty()) return emptyList()
+
+    val ftsExpression = cleanedTokens.joinToString(" OR ") { "\"$it\"" }
+    val ftsResults = runCatching {
+        val sql = SimpleSQLiteQuery(
+            """
+            SELECT pb.* FROM paper_blocks pb
+            INNER JOIN paper_blocks_fts fts ON pb.blockId = fts.blockId
+            WHERE pb.docHash = ? AND paper_blocks_fts MATCH ?
+            ORDER BY bm25(paper_blocks_fts)
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(docHash, ftsExpression, limit)
+        )
+        rawSearchBlocks(sql)
+    }.getOrDefault(emptyList())
+
+    if (ftsResults.isNotEmpty()) return ftsResults
+    return fallbackLikeSearch(docHash, cleanedTokens.first(), limit)
+}
+
+@Dao
+interface InkStrokeDao {
+    @Query("SELECT * FROM ink_strokes WHERE docHash = :docHash AND pageIdx = :pageIdx ORDER BY createdAt ASC")
+    fun observePageStrokes(docHash: String, pageIdx: Int): Flow<List<InkStrokeEntity>>
+
+    @Query("SELECT * FROM ink_strokes WHERE docHash = :docHash AND pageIdx = :pageIdx ORDER BY createdAt ASC")
+    suspend fun getPageStrokes(docHash: String, pageIdx: Int): List<InkStrokeEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(stroke: InkStrokeEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(strokes: List<InkStrokeEntity>)
+
+    @Query("DELETE FROM ink_strokes WHERE strokeId = :strokeId")
+    suspend fun deleteById(strokeId: String)
+
+    @Query("DELETE FROM ink_strokes WHERE strokeId IN (:strokeIds)")
+    suspend fun deleteByIds(strokeIds: List<String>)
+
+    @Query("DELETE FROM ink_strokes WHERE docHash = :docHash AND pageIdx = :pageIdx")
+    suspend fun deletePageStrokes(docHash: String, pageIdx: Int)
+
+    @Query("DELETE FROM ink_strokes WHERE docHash = :docHash")
+    suspend fun deleteForDoc(docHash: String)
+}
+
+@Dao
+interface ChatMessageDao {
+    @Query("SELECT * FROM chat_messages WHERE docHash = :docHash ORDER BY createdAt ASC")
+    fun observeMessages(docHash: String): Flow<List<ChatMessageEntity>>
+
+    @Query("SELECT * FROM chat_messages WHERE docHash = :docHash ORDER BY createdAt ASC")
+    suspend fun getMessages(docHash: String): List<ChatMessageEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(message: ChatMessageEntity)
+
+    @Query("DELETE FROM chat_messages WHERE docHash = :docHash")
+    suspend fun clearForDoc(docHash: String)
+}

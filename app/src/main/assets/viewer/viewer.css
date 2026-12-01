@@ -1,0 +1,156 @@
+:root {
+  --bg: #ffffff;
+  --surface: #f8fafc;
+  --text: #1e293b;
+  --muted: #64748b;
+  --border: #e2e8f0;
+  --accent: #2563eb;
+  --accent-bg: #eff6ff;
+  --orig-bg: #f1f5f9;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Noto Sans SC", "Segoe UI", Roboto, sans-serif;
+  font-size: 15.5px;
+  line-height: 1.72;
+  -webkit-font-smoothing: antialiased;
+}
+
+#root {
+  padding: 14px 16px 48px 16px;
+}
+
+.empty-state {
+  text-align: center;
+  color: var(--muted);
+  padding: 48px 20px;
+  font-size: 14px;
+}
+
+.paper-block {
+  position: relative;
+  padding: 10px 14px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  border: 1.5px solid transparent;
+  background: var(--bg);
+  transition: background-color 0.25s ease, border-color 0.25s ease, box-shadow 0.25s ease;
+  cursor: pointer;
+}
+
+.paper-block:hover {
+  background: var(--surface);
+  border-color: var(--border);
+}
+
+.paper-block.active-highlight {
+  background: var(--accent-bg);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.16);
+}
+
+.paper-block.type-equation {
+  background: #fafafa;
+  border-left: 3px solid #cbd5e1;
+  overflow-x: auto;
+  text-align: center;
+}
+
+.paper-block.type-image {
+  text-align: center;
+  background: #fafafa;
+}
+
+.paper-block img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+}
+
+.block-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+
+.block-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #e2e8f0;
+  color: #334155;
+  font-weight: 600;
+  text-transform: uppercase;
+  font-size: 10px;
+}
+
+.streaming-dot {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.translated-content h1,
+.translated-content h2,
+.translated-content h3,
+.translated-content h4 {
+  margin: 4px 0 6px 0;
+  color: #0f172a;
+  line-height: 1.38;
+}
+
+.translated-content p {
+  margin: 0 0 6px 0;
+}
+
+.translated-content p:last-child {
+  margin-bottom: 0;
+}
+
+.original-content {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--orig-bg);
+  color: #475569;
+  font-size: 13px;
+  line-height: 1.55;
+  border-left: 2.5px solid #94a3b8;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 8px 0;
+  font-size: 13px;
+  display: block;
+  overflow-x: auto;
+}
+
+th, td {
+  border: 1px solid #cbd5e1;
+  padding: 6px 8px;
+  text-align: left;
+}
+
+th {
+  background: #f1f5f9;
+  font-weight: 600;
+}
+
+.katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 4px 0;
+}
