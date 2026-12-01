@@ -14,25 +14,27 @@ class InkRepository @Inject constructor(
 ) {
     private val undoRedoManager = InkUndoRedoManager()
 
+    fun observeDocStrokes(docHash: String): Flow<List<InkStrokeEntity>> =
+        inkStrokeDao.observeDocStrokes(docHash)
+
     fun observePageStrokes(docHash: String, pageIdx: Int): Flow<List<InkStrokeEntity>> =
         inkStrokeDao.observePageStrokes(docHash, pageIdx)
 
     suspend fun saveStroke(stroke: InkStrokeEntity) {
         inkStrokeDao.upsert(stroke)
-        undoRedoManager.record(stroke.docHash, stroke.pageIdx, InkHistoryCommand.AddStroke(stroke))
+        undoRedoManager.record(stroke.docHash, InkHistoryCommand.AddStroke(stroke))
     }
 
-    suspend fun eraseStrokes(docHash: String, pageIdx: Int, strokeIds: List<String>) {
+    suspend fun eraseStrokes(docHash: String, strokeIds: List<String>) {
         if (strokeIds.isEmpty()) return
-        val existing = inkStrokeDao.getPageStrokes(docHash, pageIdx)
-            .filter { it.strokeId in strokeIds }
+        val existing = inkStrokeDao.getByIds(strokeIds)
         if (existing.isEmpty()) return
         inkStrokeDao.deleteByIds(existing.map { it.strokeId })
-        undoRedoManager.record(docHash, pageIdx, InkHistoryCommand.EraseStrokes(existing))
+        undoRedoManager.record(docHash, InkHistoryCommand.EraseStrokes(existing))
     }
 
-    suspend fun undo(docHash: String, pageIdx: Int): Boolean {
-        val cmd = undoRedoManager.popUndo(docHash, pageIdx) ?: return false
+    suspend fun undo(docHash: String): Boolean {
+        val cmd = undoRedoManager.popUndo(docHash) ?: return false
         when (cmd) {
             is InkHistoryCommand.AddStroke -> inkStrokeDao.deleteById(cmd.stroke.strokeId)
             is InkHistoryCommand.EraseStrokes -> inkStrokeDao.upsertAll(cmd.erasedStrokes)
@@ -40,8 +42,8 @@ class InkRepository @Inject constructor(
         return true
     }
 
-    suspend fun redo(docHash: String, pageIdx: Int): Boolean {
-        val cmd = undoRedoManager.popRedo(docHash, pageIdx) ?: return false
+    suspend fun redo(docHash: String): Boolean {
+        val cmd = undoRedoManager.popRedo(docHash) ?: return false
         when (cmd) {
             is InkHistoryCommand.AddStroke -> inkStrokeDao.upsert(cmd.stroke)
             is InkHistoryCommand.EraseStrokes -> inkStrokeDao.deleteByIds(cmd.erasedStrokes.map { it.strokeId })
@@ -49,7 +51,7 @@ class InkRepository @Inject constructor(
         return true
     }
 
-    fun canUndo(docHash: String, pageIdx: Int): Boolean = undoRedoManager.canUndo(docHash, pageIdx)
+    fun canUndo(docHash: String): Boolean = undoRedoManager.canUndo(docHash)
 
-    fun canRedo(docHash: String, pageIdx: Int): Boolean = undoRedoManager.canRedo(docHash, pageIdx)
+    fun canRedo(docHash: String): Boolean = undoRedoManager.canRedo(docHash)
 }

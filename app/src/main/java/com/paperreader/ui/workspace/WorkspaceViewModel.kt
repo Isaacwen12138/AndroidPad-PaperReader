@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.paperreader.data.local.ChatMessageEntity
+import com.paperreader.data.local.CollectionEntity
 import com.paperreader.data.local.DocumentEntity
 import com.paperreader.data.local.InkStrokeEntity
 import com.paperreader.data.local.PaperBlockEntity
@@ -41,33 +42,74 @@ import java.io.File
 import java.io.FileOutputStream
 import javax.inject.Inject
 
+enum class AppScreen {
+    LIBRARY,
+    READER
+}
+
+sealed interface LibraryFilter {
+    data object All : LibraryFilter
+    data object Starred : LibraryFilter
+    data object Uncategorized : LibraryFilter
+    data class ByCollection(val collectionId: String) : LibraryFilter
+}
+
+enum class LibrarySortOrder(val label: String) {
+    RECENT_READ("最近阅读"),
+    DATE_ADDED("添加时间"),
+    TITLE("标题 A-Z"),
+    YEAR("年份降序")
+}
+
 data class WorkspaceUiState(
+    // App navigation: default to Zotero-style Library screen!
+    val currentScreen: AppScreen = AppScreen.LIBRARY,
+
+    // Zotero-style Library state
+    val collections: List<CollectionEntity> = emptyList(),
     val documents: List<DocumentEntity> = emptyList(),
+    val libraryFilter: LibraryFilter = LibraryFilter.All,
+    val selectedTagFilter: String? = null,
+    val librarySearchQuery: String = "",
+    val librarySortOrder: LibrarySortOrder = LibrarySortOrder.RECENT_READ,
+    val inspectedDocHash: String? = null,
+
+    // Active Reader state
     val activeDocument: DocumentEntity? = null,
     val currentPageIdx: Int = 0,
-    val pageBitmap: Bitmap? = null,
-    val pageSize: PdfPageSize = PdfPageSize(595f, 842f),
-    val isRenderingPage: Boolean = false,
+    val pageBitmaps: Map<Int, Bitmap> = emptyMap(),
+    val pageSizes: Map<Int, PdfPageSize> = emptyMap(),
     val pageBlocks: List<PaperBlockEntity> = emptyList(),
-    val pageStrokes: List<InkStrokeEntity> = emptyList(),
+    val docStrokes: List<InkStrokeEntity> = emptyList(),
     val streamingTranslations: Map<String, String> = emptyMap(),
     val isTranslating: Boolean = false,
     val toolConfig: InkToolConfig = InkToolConfig(),
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
+
+    // Dual-pane layout (supports left/right swap + 30%-70% drag divider + collapse)
     val splitRatio: Float = 0.55f,
+    val isPaneSwapped: Boolean = false,
     val isRightPaneCollapsed: Boolean = false,
     val activeRightTab: RightPaneTab = RightPaneTab.TRANSLATION,
+
+    // Programmatic scroll & bidirectional highlight linking
     val highlightTarget: HighlightTarget? = null,
     val scrollToBlockId: String? = null,
     val scrollTriggerSeq: Long = 0L,
+    val scrollTargetPage: Int = 0,
+    val scrollTargetNormY: Float = 0f,
+    val scrollRequestToken: Long = 0L,
+
+    // AI Q&A state
     val chatMessages: List<ChatMessageEntity> = emptyList(),
     val toolCallStatus: String? = null,
     val isSendingChat: Boolean = false,
     val lassoAttachment: LassoAttachment? = null,
+
+    // Settings
     val settings: SettingsConfig = SettingsConfig(),
-    val showSettingsDialog: Boolean = false,
-    val showLibrarySheet: Boolean = false
+    val showSettingsDialog: Boolean = false
 )
 
 @HiltViewModel
@@ -87,11 +129,15 @@ class WorkspaceViewModel @Inject constructor(
     val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
 
     private var docObserveJob: Job? = null
-    private var pageObserveJob: Job? = null
+    private var strokesObserveJob: Job? = null
+    private var pageBlocksObserveJob: Job? = null
     private var chatObserveJob: Job? = null
-    private var renderJob: Job? = null
+    private var renderPagesJob: Job? = null
+    private var prefetchSizesJob: Job? = null
     private var parseJob: Job? = null
     private var translateJob: Job? = null
+
+    private var lastRenderedWidthPx: Int = 0
 
     init {
         viewModelScope.launch {
@@ -100,23 +146,143 @@ class WorkspaceViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
+            settingsDataStore.isPaneSwappedFlow.collectLatest { swapped ->
+                _uiState.update { it.copy(isPaneSwapped = swapped) }
+            }
+        }
+        viewModelScope.launch {
+            documentRepository.observeAllCollections().collectLatest { cols ->
+                _uiState.update { it.copy(collections = cols) }
+            }
+        }
+        viewModelScope.launch {
             documentRepository.observeAllDocuments().collectLatest { docs ->
-                _uiState.update { it.copy(documents = docs) }
-                if (_uiState.value.activeDocument == null && docs.isNotEmpty()) {
-                    openDocument(docs.first())
+                _uiState.update { state ->
+                    val inspected = state.inspectedDocHash?.takeIf { hash -> docs.any { it.docHash == hash } }
+                        ?: docs.firstOrNull()?.docHash
+                    state.copy(documents = docs, inspectedDocHash = inspected)
                 }
             }
         }
     }
 
-    fun importPdf(uri: Uri) {
+    // --- Zotero Library Operations ---
+
+    fun setLibraryFilter(filter: LibraryFilter) {
+        _uiState.update { it.copy(libraryFilter = filter) }
+    }
+
+    fun setSelectedTagFilter(tag: String?) {
+        _uiState.update { state ->
+            state.copy(selectedTagFilter = if (state.selectedTagFilter == tag) null else tag)
+        }
+    }
+
+    fun setLibrarySearchQuery(query: String) {
+        _uiState.update { it.copy(librarySearchQuery = query) }
+    }
+
+    fun setLibrarySortOrder(order: LibrarySortOrder) {
+        _uiState.update { it.copy(librarySortOrder = order) }
+    }
+
+    fun selectInspectedDocument(docHash: String?) {
+        _uiState.update { it.copy(inspectedDocHash = docHash) }
+    }
+
+    fun createCollection(name: String) {
+        if (name.isBlank()) return
+        viewModelScope.launch {
+            val col = documentRepository.createCollection(name)
+            _uiState.update { it.copy(libraryFilter = LibraryFilter.ByCollection(col.collectionId)) }
+            _snackbarEvents.tryEmit("已创建文件夹「${col.name}」")
+        }
+    }
+
+    fun renameCollection(collectionId: String, newName: String) {
+        viewModelScope.launch {
+            documentRepository.renameCollection(collectionId, newName)
+        }
+    }
+
+    fun deleteCollection(collectionId: String) {
+        viewModelScope.launch {
+            documentRepository.deleteCollection(collectionId)
+            _uiState.update { state ->
+                val filter = state.libraryFilter
+                val resetFilter = if (filter is LibraryFilter.ByCollection && filter.collectionId == collectionId) {
+                    LibraryFilter.All
+                } else filter
+                state.copy(libraryFilter = resetFilter)
+            }
+            _snackbarEvents.tryEmit("已删除文件夹（文献已移至未分类）")
+        }
+    }
+
+    fun toggleStarred(doc: DocumentEntity) {
+        viewModelScope.launch {
+            documentRepository.toggleStarred(doc.docHash, !doc.isStarred)
+        }
+    }
+
+    fun assignToCollection(docHash: String, collectionId: String?) {
+        viewModelScope.launch {
+            documentRepository.assignToCollection(docHash, collectionId)
+        }
+    }
+
+    fun updateDocumentMetadata(
+        docHash: String,
+        title: String,
+        authors: String,
+        venue: String,
+        year: String,
+        doi: String,
+        tags: List<String>,
+        collectionId: String?,
+        notes: String
+    ) {
+        viewModelScope.launch {
+            documentRepository.updateDocumentMetadata(
+                docHash = docHash,
+                title = title,
+                authors = authors,
+                venue = venue,
+                year = year,
+                doi = doi,
+                tags = tags,
+                collectionId = collectionId,
+                notes = notes
+            )
+            _snackbarEvents.tryEmit("文献元数据已保存")
+        }
+    }
+
+    fun deleteDocument(docHash: String) {
+        viewModelScope.launch {
+            if (_uiState.value.activeDocument?.docHash == docHash) {
+                backToLibrary()
+                _uiState.update { it.copy(activeDocument = null, pageBitmaps = emptyMap()) }
+            }
+            documentRepository.deleteDocument(docHash)
+            _snackbarEvents.tryEmit("已删除论文及相关批注")
+        }
+    }
+
+    fun importPdf(uri: Uri, openImmediately: Boolean = false) {
+        val targetCollectionId = (_uiState.value.libraryFilter as? LibraryFilter.ByCollection)?.collectionId
         viewModelScope.launch {
             runCatching {
-                documentRepository.importPdf(uri)
+                documentRepository.importPdf(uri, targetCollectionId = targetCollectionId)
             }.onSuccess { doc ->
-                openDocument(doc)
-                if (doc.parseStatus != ParseStatus.DONE) {
-                    triggerMinerUParse(force = false)
+                _uiState.update { it.copy(inspectedDocHash = doc.docHash) }
+                if (openImmediately) {
+                    openDocument(doc)
+                } else {
+                    _snackbarEvents.tryEmit("已导入《${doc.title}》（共 ${doc.pageCount} 页）")
+                }
+                if (doc.parseStatus != ParseStatus.DONE && _uiState.value.settings.isMinerUConfigured) {
+                    triggerMinerUParseForDoc(doc.docHash, force = false)
                 }
             }.onFailure { err ->
                 _snackbarEvents.tryEmit("导入 PDF 失败: ${err.message}")
@@ -124,25 +290,40 @@ class WorkspaceViewModel @Inject constructor(
         }
     }
 
+    fun backToLibrary() {
+        _uiState.update { it.copy(currentScreen = AppScreen.LIBRARY) }
+    }
+
+    // --- Open Document in Reader ---
+
     fun openDocument(doc: DocumentEntity) {
-        val prevHash = _uiState.value.activeDocument?.docHash
-        if (prevHash == doc.docHash && _uiState.value.pageBitmap != null) {
-            _uiState.update { it.copy(showLibrarySheet = false) }
+        val sameDoc = _uiState.value.activeDocument?.docHash == doc.docHash &&
+            _uiState.value.pageBitmaps.isNotEmpty()
+        if (sameDoc) {
+            _uiState.update { it.copy(currentScreen = AppScreen.READER) }
             return
         }
 
         val targetPage = doc.lastReadPage.coerceIn(0, (doc.pageCount - 1).coerceAtLeast(0))
+        lastRenderedWidthPx = 0
+
         _uiState.update {
             it.copy(
+                currentScreen = AppScreen.READER,
                 activeDocument = doc,
                 currentPageIdx = targetPage,
-                pageBitmap = null,
+                pageBitmaps = emptyMap(),
+                pageSizes = emptyMap(),
                 pageBlocks = emptyList(),
-                pageStrokes = emptyList(),
+                docStrokes = emptyList(),
                 streamingTranslations = emptyMap(),
                 highlightTarget = null,
                 lassoAttachment = null,
-                showLibrarySheet = false
+                canUndo = inkRepository.canUndo(doc.docHash),
+                canRedo = inkRepository.canRedo(doc.docHash),
+                scrollTargetPage = targetPage,
+                scrollTargetNormY = 0f,
+                scrollRequestToken = System.currentTimeMillis()
             )
         }
 
@@ -160,6 +341,19 @@ class WorkspaceViewModel @Inject constructor(
             }
         }
 
+        strokesObserveJob?.cancel()
+        strokesObserveJob = viewModelScope.launch {
+            inkRepository.observeDocStrokes(doc.docHash).collectLatest { allStrokes ->
+                _uiState.update {
+                    it.copy(
+                        docStrokes = allStrokes,
+                        canUndo = inkRepository.canUndo(doc.docHash),
+                        canRedo = inkRepository.canRedo(doc.docHash)
+                    )
+                }
+            }
+        }
+
         chatObserveJob?.cancel()
         chatObserveJob = viewModelScope.launch {
             aiRepository.observeChatMessages(doc.docHash).collectLatest { msgs ->
@@ -167,101 +361,149 @@ class WorkspaceViewModel @Inject constructor(
             }
         }
 
-        switchToPage(doc.docHash, targetPage)
-    }
-
-    fun goToPage(pageIdx: Int) {
-        val doc = _uiState.value.activeDocument ?: return
-        val clamped = pageIdx.coerceIn(0, (doc.pageCount - 1).coerceAtLeast(0))
-        if (clamped == _uiState.value.currentPageIdx) return
-        switchToPage(doc.docHash, clamped)
-    }
-
-    private fun switchToPage(docHash: String, pageIdx: Int) {
-        _uiState.update {
-            it.copy(
-                currentPageIdx = pageIdx,
-                pageBitmap = null,
-                streamingTranslations = emptyMap(),
-                canUndo = inkRepository.canUndo(docHash, pageIdx),
-                canRedo = inkRepository.canRedo(docHash, pageIdx)
-            )
-        }
-
-        viewModelScope.launch {
-            documentRepository.updateLastReadPage(docHash, pageIdx)
-        }
-
-        pageObserveJob?.cancel()
-        pageObserveJob = viewModelScope.launch {
-            launch {
-                documentRepository.observePageBlocks(docHash, pageIdx).collectLatest { blocks ->
-                    _uiState.update { it.copy(pageBlocks = blocks) }
+        // Preload page aspect ratios asynchronously for smooth multi-page vertical layout
+        prefetchSizesJob?.cancel()
+        prefetchSizesJob = viewModelScope.launch {
+            val pdfFile = File(doc.fileUri)
+            if (!pdfFile.exists()) return@launch
+            val loaded = mutableMapOf<Int, PdfPageSize>()
+            val limit = doc.pageCount.coerceAtMost(200)
+            for (p in 0 until limit) {
+                runCatching {
+                    loaded[p] = pdfPageRenderer.getPageSize(pdfFile, p)
+                }
+                if (p == targetPage || p % 10 == 9 || p == limit - 1) {
+                    _uiState.update { it.copy(pageSizes = it.pageSizes + loaded) }
                 }
             }
-            launch {
-                inkRepository.observePageStrokes(docHash, pageIdx).collectLatest { strokes ->
-                    _uiState.update {
-                        it.copy(
-                            pageStrokes = strokes,
-                            canUndo = inkRepository.canUndo(docHash, pageIdx),
-                            canRedo = inkRepository.canRedo(docHash, pageIdx)
+        }
+
+        observePageBlocksFor(doc.docHash, targetPage)
+        renderPages(
+            doc = doc,
+            pages = listOf(targetPage, targetPage + 1, targetPage - 1)
+                .filter { it in 0 until doc.pageCount }
+                .distinct(),
+            targetWidthPx = 1280
+        )
+
+        if (doc.parseStatus == ParseStatus.DONE) {
+            schedulePageTranslation(doc.docHash, targetPage)
+        }
+    }
+
+    /**
+     * 连续纵向滚动时由 PdfAnnotationSurfaceView 回调当前中心页与可见缓冲页列表
+     */
+    fun onVisiblePagesChanged(centerPage: Int, renderPages: List<Int>, targetWidthPx: Int) {
+        val doc = _uiState.value.activeDocument ?: return
+        val safeCenter = centerPage.coerceIn(0, (doc.pageCount - 1).coerceAtLeast(0))
+
+        if (safeCenter != _uiState.value.currentPageIdx) {
+            _uiState.update {
+                it.copy(
+                    currentPageIdx = safeCenter,
+                    streamingTranslations = emptyMap()
+                )
+            }
+            viewModelScope.launch {
+                documentRepository.updateLastReadPage(doc.docHash, safeCenter)
+            }
+            observePageBlocksFor(doc.docHash, safeCenter)
+            if (doc.parseStatus == ParseStatus.DONE) {
+                schedulePageTranslation(doc.docHash, safeCenter)
+            }
+        }
+
+        renderPages(doc = doc, pages = renderPages, targetWidthPx = targetWidthPx)
+    }
+
+    fun jumpToPage(pageIdx: Int, normalizedY: Float = 0f) {
+        val doc = _uiState.value.activeDocument ?: return
+        val clamped = pageIdx.coerceIn(0, (doc.pageCount - 1).coerceAtLeast(0))
+        _uiState.update {
+            it.copy(
+                currentPageIdx = clamped,
+                scrollTargetPage = clamped,
+                scrollTargetNormY = normalizedY,
+                scrollRequestToken = System.currentTimeMillis()
+            )
+        }
+        viewModelScope.launch {
+            documentRepository.updateLastReadPage(doc.docHash, clamped)
+        }
+        observePageBlocksFor(doc.docHash, clamped)
+        if (doc.parseStatus == ParseStatus.DONE) {
+            schedulePageTranslation(doc.docHash, clamped)
+        }
+    }
+
+    private fun observePageBlocksFor(docHash: String, pageIdx: Int) {
+        pageBlocksObserveJob?.cancel()
+        pageBlocksObserveJob = viewModelScope.launch {
+            documentRepository.observePageBlocks(docHash, pageIdx).collectLatest { blocks ->
+                _uiState.update { it.copy(pageBlocks = blocks) }
+            }
+        }
+    }
+
+    private fun renderPages(doc: DocumentEntity, pages: List<Int>, targetWidthPx: Int) {
+        val file = File(doc.fileUri)
+        if (!file.exists() || pages.isEmpty()) return
+
+        val widthChangedSignificantly = kotlin.math.abs(targetWidthPx - lastRenderedWidthPx) >= 240
+        val existingBitmaps = _uiState.value.pageBitmaps
+        val pagesToRender = if (widthChangedSignificantly) {
+            pages
+        } else {
+            pages.filter { idx -> existingBitmaps[idx]?.isRecycled != false }
+        }
+        if (pagesToRender.isEmpty()) return
+
+        renderPagesJob?.cancel()
+        renderPagesJob = viewModelScope.launch {
+            lastRenderedWidthPx = targetWidthPx
+            for (p in pagesToRender) {
+                if (p !in 0 until doc.pageCount) continue
+                runCatching {
+                    pdfPageRenderer.renderPage(file, p, targetWidthPx)
+                }.onSuccess { (bmp, size) ->
+                    _uiState.update { state ->
+                        // Keep bitmaps near currently visible range to control memory usage
+                        val keepSet = (pages + listOf(p)).toSet()
+                        val pruned = state.pageBitmaps.filterKeys { k ->
+                            k in keepSet || kotlin.math.abs(k - state.currentPageIdx) <= 3
+                        } + (p to bmp)
+                        state.copy(
+                            pageBitmaps = pruned,
+                            pageSizes = state.pageSizes + (p to size)
                         )
                     }
                 }
-            }
-        }
-
-        renderCurrentPage(targetWidthPx = 1280)
-
-        if (_uiState.value.activeDocument?.parseStatus == ParseStatus.DONE) {
-            schedulePageTranslation(docHash, pageIdx)
-        }
-    }
-
-    fun renderCurrentPage(targetWidthPx: Int) {
-        val doc = _uiState.value.activeDocument ?: return
-        val pageIdx = _uiState.value.currentPageIdx
-        val file = File(doc.fileUri)
-        if (!file.exists()) return
-
-        renderJob?.cancel()
-        renderJob = viewModelScope.launch {
-            _uiState.update { it.copy(isRenderingPage = true) }
-            runCatching {
-                pdfPageRenderer.renderPage(file, pageIdx, targetWidthPx)
-            }.onSuccess { (bmp, size) ->
-                _uiState.update {
-                    it.copy(
-                        pageBitmap = bmp,
-                        pageSize = size,
-                        isRenderingPage = false
-                    )
-                }
-            }.onFailure { err ->
-                _uiState.update { it.copy(isRenderingPage = false) }
-                _snackbarEvents.tryEmit("页面渲染失败: ${err.message}")
             }
         }
     }
 
     fun triggerMinerUParse(force: Boolean = true) {
         val doc = _uiState.value.activeDocument ?: return
+        triggerMinerUParseForDoc(doc.docHash, force = force)
+    }
+
+    private fun triggerMinerUParseForDoc(docHash: String, force: Boolean) {
         parseJob?.cancel()
         parseJob = viewModelScope.launch {
-            val result = documentRepository.parseDocumentWithMinerU(doc.docHash, force = force)
+            val result = documentRepository.parseDocumentWithMinerU(docHash, force = force)
             result.onSuccess { count ->
                 _snackbarEvents.tryEmit("MinerU 解析完成，共提取 $count 个结构化块")
-                schedulePageTranslation(doc.docHash, _uiState.value.currentPageIdx)
+                if (_uiState.value.activeDocument?.docHash == docHash) {
+                    schedulePageTranslation(docHash, _uiState.value.currentPageIdx)
+                }
             }.onFailure { err ->
                 _snackbarEvents.tryEmit(err.message ?: "MinerU 解析失败")
             }
         }
     }
 
-    /**
-     * 逐页确定性翻译 + 第 N+1 页后台静默预翻译
-     */
     fun schedulePageTranslation(docHash: String, pageIdx: Int) {
         val doc = _uiState.value.activeDocument ?: return
         if (!_uiState.value.settings.isTranslateConfigured) return
@@ -288,7 +530,6 @@ class WorkspaceViewModel @Inject constructor(
                 _uiState.update { it.copy(isTranslating = false) }
             }
 
-            // 当前页完成后静默预翻译第 N+1 页
             val nextPage = pageIdx + 1
             if (nextPage < doc.pageCount) {
                 runCatching {
@@ -308,7 +549,7 @@ class WorkspaceViewModel @Inject constructor(
         schedulePageTranslation(doc.docHash, _uiState.value.currentPageIdx)
     }
 
-    // --- Ink & Tool controls ---
+    // --- Ink & Tool Controls ---
 
     fun selectTool(tool: InkTool) {
         _uiState.update { it.copy(toolConfig = it.toolConfig.copy(tool = tool)) }
@@ -343,8 +584,8 @@ class WorkspaceViewModel @Inject constructor(
             inkRepository.saveStroke(entity)
             _uiState.update {
                 it.copy(
-                    canUndo = inkRepository.canUndo(entity.docHash, entity.pageIdx),
-                    canRedo = inkRepository.canRedo(entity.docHash, entity.pageIdx)
+                    canUndo = inkRepository.canUndo(entity.docHash),
+                    canRedo = inkRepository.canRedo(entity.docHash)
                 )
             }
         }
@@ -352,13 +593,12 @@ class WorkspaceViewModel @Inject constructor(
 
     fun onStrokesErased(strokeIds: List<String>) {
         val doc = _uiState.value.activeDocument ?: return
-        val pageIdx = _uiState.value.currentPageIdx
         viewModelScope.launch {
-            inkRepository.eraseStrokes(doc.docHash, pageIdx, strokeIds)
+            inkRepository.eraseStrokes(doc.docHash, strokeIds)
             _uiState.update {
                 it.copy(
-                    canUndo = inkRepository.canUndo(doc.docHash, pageIdx),
-                    canRedo = inkRepository.canRedo(doc.docHash, pageIdx)
+                    canUndo = inkRepository.canUndo(doc.docHash),
+                    canRedo = inkRepository.canRedo(doc.docHash)
                 )
             }
         }
@@ -366,13 +606,12 @@ class WorkspaceViewModel @Inject constructor(
 
     fun undoInk() {
         val doc = _uiState.value.activeDocument ?: return
-        val pageIdx = _uiState.value.currentPageIdx
         viewModelScope.launch {
-            inkRepository.undo(doc.docHash, pageIdx)
+            inkRepository.undo(doc.docHash)
             _uiState.update {
                 it.copy(
-                    canUndo = inkRepository.canUndo(doc.docHash, pageIdx),
-                    canRedo = inkRepository.canRedo(doc.docHash, pageIdx)
+                    canUndo = inkRepository.canUndo(doc.docHash),
+                    canRedo = inkRepository.canRedo(doc.docHash)
                 )
             }
         }
@@ -380,13 +619,12 @@ class WorkspaceViewModel @Inject constructor(
 
     fun redoInk() {
         val doc = _uiState.value.activeDocument ?: return
-        val pageIdx = _uiState.value.currentPageIdx
         viewModelScope.launch {
-            inkRepository.redo(doc.docHash, pageIdx)
+            inkRepository.redo(doc.docHash)
             _uiState.update {
                 it.copy(
-                    canUndo = inkRepository.canUndo(doc.docHash, pageIdx),
-                    canRedo = inkRepository.canRedo(doc.docHash, pageIdx)
+                    canUndo = inkRepository.canUndo(doc.docHash),
+                    canRedo = inkRepository.canRedo(doc.docHash)
                 )
             }
         }
@@ -394,49 +632,29 @@ class WorkspaceViewModel @Inject constructor(
 
     // --- Bidirectional PDF <-> Translation / Chat Linking ---
 
-    /**
-     * 点击左侧 PDF -> 归一化坐标命中 PaperBlock.bbox -> 右侧滚动并高亮对应 blockId
-     */
-    fun onPdfNormalizedTap(nx: Float, ny: Float) {
-        val blocks = _uiState.value.pageBlocks
-        if (blocks.isEmpty()) return
-
-        val hit = blocks
-            .mapNotNull { block ->
-                val bbox = NormalizedBBox.parseJson(block.bboxJson) ?: return@mapNotNull null
-                if (bbox.contains(nx, ny)) block to bbox else null
-            }
-            .minByOrNull { (_, bbox) -> bbox.area() }
-            ?: return
-
-        val (block, bbox) = hit
-        _uiState.update {
-            it.copy(
-                isRightPaneCollapsed = false,
-                activeRightTab = RightPaneTab.TRANSLATION,
-                scrollToBlockId = block.blockId,
-                scrollTriggerSeq = System.currentTimeMillis(),
-                highlightTarget = HighlightTarget(
-                    blockId = block.blockId,
-                    pageIdx = block.pageIdx,
-                    bbox = bbox
-                )
-            )
-        }
-    }
-
-    /**
-     * 点击右侧译文段落 -> 左侧跳转至对应页并在 bbox 绘制脉冲高亮框
-     */
-    fun onTranslationBlockClicked(blockId: String) {
+    fun onPdfNormalizedTap(pageIdx: Int, nx: Float, ny: Float) {
+        val doc = _uiState.value.activeDocument ?: return
         viewModelScope.launch {
-            val block = documentRepository.getBlockById(blockId) ?: return@launch
-            val bbox = NormalizedBBox.parseJson(block.bboxJson) ?: return@launch
-            if (block.pageIdx != _uiState.value.currentPageIdx) {
-                switchToPage(block.docHash, block.pageIdx)
+            if (pageIdx != _uiState.value.currentPageIdx) {
+                _uiState.update { it.copy(currentPageIdx = pageIdx) }
+                observePageBlocksFor(doc.docHash, pageIdx)
             }
+            val blocks = documentRepository.getPageBlocks(doc.docHash, pageIdx)
+            val hit = blocks
+                .mapNotNull { block ->
+                    val bbox = NormalizedBBox.parseJson(block.bboxJson) ?: return@mapNotNull null
+                    if (bbox.contains(nx, ny)) block to bbox else null
+                }
+                .minByOrNull { (_, bbox) -> bbox.area() }
+                ?: return@launch
+
+            val (block, bbox) = hit
             _uiState.update {
                 it.copy(
+                    isRightPaneCollapsed = false,
+                    activeRightTab = RightPaneTab.TRANSLATION,
+                    scrollToBlockId = block.blockId,
+                    scrollTriggerSeq = System.currentTimeMillis(),
                     highlightTarget = HighlightTarget(
                         blockId = block.blockId,
                         pageIdx = block.pageIdx,
@@ -447,44 +665,55 @@ class WorkspaceViewModel @Inject constructor(
         }
     }
 
-    /**
-     * 点击 AI 回答中的 [Page X] 溯源标签 -> 左侧跳转至对应页并脉冲高亮
-     */
+    fun onTranslationBlockClicked(blockId: String) {
+        viewModelScope.launch {
+            val block = documentRepository.getBlockById(blockId) ?: return@launch
+            val bbox = NormalizedBBox.parseJson(block.bboxJson) ?: return@launch
+            _uiState.update {
+                it.copy(
+                    currentPageIdx = block.pageIdx,
+                    scrollTargetPage = block.pageIdx,
+                    scrollTargetNormY = bbox.y0,
+                    scrollRequestToken = System.currentTimeMillis(),
+                    highlightTarget = HighlightTarget(
+                        blockId = block.blockId,
+                        pageIdx = block.pageIdx,
+                        bbox = bbox
+                    )
+                )
+            }
+        }
+    }
+
     fun onChatCitationClicked(pageIdx0Based: Int, blockId: String?) {
         val doc = _uiState.value.activeDocument ?: return
         viewModelScope.launch {
             val safePage = pageIdx0Based.coerceIn(0, (doc.pageCount - 1).coerceAtLeast(0))
-            if (safePage != _uiState.value.currentPageIdx) {
-                switchToPage(doc.docHash, safePage)
-            }
             val block = if (!blockId.isNullOrBlank()) {
                 documentRepository.getBlockById(blockId)
             } else {
                 documentRepository.getPageBlocks(doc.docHash, safePage).firstOrNull()
             }
             val bbox = NormalizedBBox.parseJson(block?.bboxJson)
-            if (block != null && bbox != null) {
-                _uiState.update {
-                    it.copy(
-                        highlightTarget = HighlightTarget(
-                            blockId = block.blockId,
-                            pageIdx = block.pageIdx,
-                            bbox = bbox
-                        )
-                    )
-                }
+            _uiState.update {
+                it.copy(
+                    currentPageIdx = safePage,
+                    scrollTargetPage = safePage,
+                    scrollTargetNormY = bbox?.y0 ?: 0f,
+                    scrollRequestToken = System.currentTimeMillis(),
+                    highlightTarget = if (block != null && bbox != null) {
+                        HighlightTarget(blockId = block.blockId, pageIdx = block.pageIdx, bbox = bbox)
+                    } else null
+                )
             }
+            observePageBlocksFor(doc.docHash, safePage)
         }
     }
 
     // --- AI Lasso & Q&A ---
 
-    /**
-     * 触控笔 AI 套索圈选完成：裁切高清 Bitmap + 匹配范围内 PaperBlock 文本 -> 一键送入右侧问答输入框
-     */
-    fun onLassoCompleted(bbox: NormalizedBBox) {
+    fun onLassoCompleted(pageIdx: Int, bbox: NormalizedBBox) {
         val doc = _uiState.value.activeDocument ?: return
-        val pageIdx = _uiState.value.currentPageIdx
         val pdfFile = File(doc.fileUri)
         if (!pdfFile.exists()) return
 
@@ -500,7 +729,8 @@ class WorkspaceViewModel @Inject constructor(
                     cropped.recycle()
                     file
                 }
-                val overlapping = _uiState.value.pageBlocks.filter { block ->
+                val pageBlocks = documentRepository.getPageBlocks(doc.docHash, pageIdx)
+                val overlapping = pageBlocks.filter { block ->
                     NormalizedBBox.parseJson(block.bboxJson)?.intersects(bbox) == true
                 }
                 LassoAttachment(
@@ -519,7 +749,7 @@ class WorkspaceViewModel @Inject constructor(
                         activeRightTab = RightPaneTab.QA_CHAT
                     )
                 }
-                _snackbarEvents.tryEmit("已将圈选区域裁切并附加到 AI 问答输入框")
+                _snackbarEvents.tryEmit("已将第 ${pageIdx + 1} 页圈选区域附加至 AI 问答输入框")
             }.onFailure { err ->
                 _snackbarEvents.tryEmit("AI 套索裁切失败: ${err.message}")
             }
@@ -571,10 +801,18 @@ class WorkspaceViewModel @Inject constructor(
         }
     }
 
-    // --- Layout & Settings UI state ---
+    // --- Layout & Settings Controls ---
 
     fun updateSplitRatio(newRatio: Float) {
         _uiState.update { it.copy(splitRatio = newRatio.coerceIn(0.30f, 0.70f)) }
+    }
+
+    fun toggleSwapPanes() {
+        val next = !_uiState.value.isPaneSwapped
+        _uiState.update { it.copy(isPaneSwapped = next) }
+        viewModelScope.launch {
+            settingsDataStore.setPaneSwapped(next)
+        }
     }
 
     fun toggleRightPaneCollapsed() {
@@ -587,10 +825,6 @@ class WorkspaceViewModel @Inject constructor(
 
     fun setShowSettings(show: Boolean) {
         _uiState.update { it.copy(showSettingsDialog = show) }
-    }
-
-    fun setShowLibrary(show: Boolean) {
-        _uiState.update { it.copy(showLibrarySheet = show) }
     }
 
     fun saveSettings(config: SettingsConfig) {

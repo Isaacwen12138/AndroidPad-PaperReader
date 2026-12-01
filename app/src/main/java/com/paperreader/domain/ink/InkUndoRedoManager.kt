@@ -8,53 +8,44 @@ sealed interface InkHistoryCommand {
 }
 
 /**
- * 按页维护的触控笔批注撤销 / 重做栈（支持书写与橡皮擦除）
+ * 按文档维护的触控笔批注撤销 / 重做栈（适配多页连续滚动，跨页擦除也可一键撤销）
  */
-class InkUndoRedoManager(private val maxHistoryPerPage: Int = 50) {
+class InkUndoRedoManager(private val maxHistoryPerDoc: Int = 80) {
 
     private val undoStacks = mutableMapOf<String, ArrayDeque<InkHistoryCommand>>()
     private val redoStacks = mutableMapOf<String, ArrayDeque<InkHistoryCommand>>()
 
-    private fun pageKey(docHash: String, pageIdx: Int): String = "${docHash}_$pageIdx"
-
-    fun record(docHash: String, pageIdx: Int, command: InkHistoryCommand) {
-        val key = pageKey(docHash, pageIdx)
-        val undo = undoStacks.getOrPut(key) { ArrayDeque() }
+    fun record(docHash: String, command: InkHistoryCommand) {
+        val undo = undoStacks.getOrPut(docHash) { ArrayDeque() }
         undo.addLast(command)
-        while (undo.size > maxHistoryPerPage) {
+        while (undo.size > maxHistoryPerDoc) {
             undo.removeFirst()
         }
-        redoStacks[key]?.clear()
+        redoStacks[docHash]?.clear()
     }
 
-    fun popUndo(docHash: String, pageIdx: Int): InkHistoryCommand? {
-        val key = pageKey(docHash, pageIdx)
-        val undo = undoStacks[key] ?: return null
+    fun popUndo(docHash: String): InkHistoryCommand? {
+        val undo = undoStacks[docHash] ?: return null
         if (undo.isEmpty()) return null
         val cmd = undo.removeLast()
-        redoStacks.getOrPut(key) { ArrayDeque() }.addLast(cmd)
+        redoStacks.getOrPut(docHash) { ArrayDeque() }.addLast(cmd)
         return cmd
     }
 
-    fun popRedo(docHash: String, pageIdx: Int): InkHistoryCommand? {
-        val key = pageKey(docHash, pageIdx)
-        val redo = redoStacks[key] ?: return null
+    fun popRedo(docHash: String): InkHistoryCommand? {
+        val redo = redoStacks[docHash] ?: return null
         if (redo.isEmpty()) return null
         val cmd = redo.removeLast()
-        undoStacks.getOrPut(key) { ArrayDeque() }.addLast(cmd)
+        undoStacks.getOrPut(docHash) { ArrayDeque() }.addLast(cmd)
         return cmd
     }
 
-    fun canUndo(docHash: String, pageIdx: Int): Boolean {
-        return undoStacks[pageKey(docHash, pageIdx)]?.isNotEmpty() == true
-    }
+    fun canUndo(docHash: String): Boolean = undoStacks[docHash]?.isNotEmpty() == true
 
-    fun canRedo(docHash: String, pageIdx: Int): Boolean {
-        return redoStacks[pageKey(docHash, pageIdx)]?.isNotEmpty() == true
-    }
+    fun canRedo(docHash: String): Boolean = redoStacks[docHash]?.isNotEmpty() == true
 
     fun clearForDoc(docHash: String) {
-        undoStacks.keys.removeAll { it.startsWith("${docHash}_") }
-        redoStacks.keys.removeAll { it.startsWith("${docHash}_") }
+        undoStacks.remove(docHash)
+        redoStacks.remove(docHash)
     }
 }

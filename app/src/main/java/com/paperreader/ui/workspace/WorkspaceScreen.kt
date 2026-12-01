@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -22,12 +21,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.AutoFixHigh
@@ -36,15 +34,12 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.CloseFullscreen
 import androidx.compose.material.icons.filled.CropFree
-import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.UploadFile
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -58,7 +53,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -75,11 +69,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.paperreader.data.local.DocumentEntity
 import com.paperreader.data.local.ParseStatus
 import com.paperreader.domain.model.InkTool
 import com.paperreader.domain.model.RightPaneTab
 import com.paperreader.ui.chat.ChatPanel
+import com.paperreader.ui.library.LibraryScreen
 import com.paperreader.ui.pdf.PdfPane
 import com.paperreader.ui.settings.SettingsDialog
 import com.paperreader.ui.translation.TranslationPane
@@ -112,13 +106,14 @@ fun WorkspaceScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            viewModel.importPdf(uri)
+            val openNow = state.currentScreen == AppScreen.READER
+            viewModel.importPdf(uri, openImmediately = openNow)
         }
     }
 
     LaunchedEffect(externalPdfUri) {
         if (externalPdfUri != null) {
-            viewModel.importPdf(externalPdfUri)
+            viewModel.importPdf(externalPdfUri, openImmediately = true)
             onExternalPdfConsumed()
         }
     }
@@ -132,114 +127,67 @@ fun WorkspaceScreen(
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
-            WorkspaceTopToolbar(
-                state = state,
-                onOpenLibrary = { viewModel.setShowLibrary(true) },
-                onImportPdf = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
-                onSelectTool = viewModel::selectTool,
-                onSelectColor = viewModel::selectColor,
-                onUpdateBrushSize = viewModel::updateBrushSize,
-                onUndo = viewModel::undoInk,
-                onRedo = viewModel::redoInk,
-                onTriggerParse = { viewModel.triggerMinerUParse(force = true) },
-                onToggleRightPane = viewModel::toggleRightPaneCollapsed,
-                onOpenSettings = { viewModel.setShowSettings(true) }
-            )
+            if (state.currentScreen == AppScreen.READER) {
+                ReaderTopToolbar(
+                    state = state,
+                    onBackToLibrary = viewModel::backToLibrary,
+                    onSelectTool = viewModel::selectTool,
+                    onSelectColor = viewModel::selectColor,
+                    onUpdateBrushSize = viewModel::updateBrushSize,
+                    onUndo = viewModel::undoInk,
+                    onRedo = viewModel::redoInk,
+                    onTriggerParse = { viewModel.triggerMinerUParse(force = true) },
+                    onSwapPanes = viewModel::toggleSwapPanes,
+                    onToggleRightPane = viewModel::toggleRightPaneCollapsed,
+                    onOpenSettings = { viewModel.setShowSettings(true) }
+                )
+            }
         }
     ) { innerPadding ->
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-        ) {
-            val totalWidthPx = with(LocalDensity.current) { maxWidth.toPx() }.coerceAtLeast(1f)
+        when (state.currentScreen) {
+            AppScreen.LIBRARY -> {
+                LibraryScreen(
+                    state = state,
+                    onImportPdf = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
+                    onOpenDocument = viewModel::openDocument,
+                    onSelectInspected = viewModel::selectInspectedDocument,
+                    onFilterChange = viewModel::setLibraryFilter,
+                    onTagFilterClick = viewModel::setSelectedTagFilter,
+                    onSearchQueryChange = viewModel::setLibrarySearchQuery,
+                    onSortOrderChange = viewModel::setLibrarySortOrder,
+                    onCreateCollection = viewModel::createCollection,
+                    onRenameCollection = viewModel::renameCollection,
+                    onDeleteCollection = viewModel::deleteCollection,
+                    onToggleStarred = viewModel::toggleStarred,
+                    onSaveMetadata = viewModel::updateDocumentMetadata,
+                    onDeleteDocument = viewModel::deleteDocument,
+                    onOpenSettings = { viewModel.setShowSettings(true) },
+                    modifier = Modifier.padding(innerPadding)
+                )
+            }
 
-            Row(modifier = Modifier.fillMaxSize()) {
-                // Left Pane: PDF + 4-Layer Stylus Annotation
-                val leftWeight = if (state.isRightPaneCollapsed) 1f else state.splitRatio
-                Box(
+            AppScreen.READER -> {
+                ReaderDualPaneContent(
+                    state = state,
+                    onImportPdf = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
+                    onJumpToPage = { pageIdx -> viewModel.jumpToPage(pageIdx) },
+                    onVisiblePagesChanged = viewModel::onVisiblePagesChanged,
+                    onStrokeCommitted = viewModel::onStrokeCommitted,
+                    onStrokesErased = viewModel::onStrokesErased,
+                    onNormalizedTap = viewModel::onPdfNormalizedTap,
+                    onLassoCompleted = viewModel::onLassoCompleted,
+                    onUpdateSplitRatio = viewModel::updateSplitRatio,
+                    onSelectRightTab = viewModel::selectRightTab,
+                    onTranslationBlockClicked = viewModel::onTranslationBlockClicked,
+                    onRetranslatePage = viewModel::retranslateCurrentPage,
+                    onSendQuestion = viewModel::sendChatQuestion,
+                    onClearLassoAttachment = viewModel::clearLassoAttachment,
+                    onClearChat = viewModel::clearChatHistory,
+                    onCitationPageClick = viewModel::onChatCitationClicked,
                     modifier = Modifier
-                        .weight(leftWeight)
-                        .fillMaxHeight()
-                ) {
-                    PdfPane(
-                        document = state.activeDocument,
-                        currentPageIdx = state.currentPageIdx,
-                        pageBitmap = state.pageBitmap,
-                        pageSize = state.pageSize,
-                        isRenderingPage = state.isRenderingPage,
-                        pageStrokes = state.pageStrokes,
-                        toolConfig = state.toolConfig,
-                        highlightTarget = state.highlightTarget,
-                        onImportPdfClick = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
-                        onPageChange = viewModel::goToPage,
-                        onRequestHighResBitmap = viewModel::renderCurrentPage,
-                        onStrokeCommitted = viewModel::onStrokeCommitted,
-                        onStrokesErased = viewModel::onStrokesErased,
-                        onNormalizedTap = viewModel::onPdfNormalizedTap,
-                        onLassoCompleted = viewModel::onLassoCompleted
-                    )
-                }
-
-                // Draggable Divider (30% - 70%) + Right Pane
-                if (!state.isRightPaneCollapsed) {
-                    DraggableSplitDivider(
-                        onDragDeltaPx = { dx ->
-                            val newRatio = (state.splitRatio + dx / totalWidthPx).coerceIn(0.30f, 0.70f)
-                            viewModel.updateSplitRatio(newRatio)
-                        }
-                    )
-
-                    Column(
-                        modifier = Modifier
-                            .weight(1f - state.splitRatio)
-                            .fillMaxHeight()
-                            .background(MaterialTheme.colorScheme.surface)
-                    ) {
-                        TabRow(selectedTabIndex = state.activeRightTab.ordinal) {
-                            RightPaneTab.entries.forEach { tab ->
-                                Tab(
-                                    selected = state.activeRightTab == tab,
-                                    onClick = { viewModel.selectRightTab(tab) },
-                                    text = {
-                                        Text(
-                                            text = tab.label,
-                                            fontWeight = if (state.activeRightTab == tab) FontWeight.Bold else FontWeight.Normal
-                                        )
-                                    }
-                                )
-                            }
-                        }
-
-                        when (state.activeRightTab) {
-                            RightPaneTab.TRANSLATION -> {
-                                TranslationPane(
-                                    parseStatus = state.activeDocument?.parseStatus ?: ParseStatus.PENDING,
-                                    pageBlocks = state.pageBlocks,
-                                    streamingTranslations = state.streamingTranslations,
-                                    scrollToBlockId = state.scrollToBlockId,
-                                    scrollTriggerSeq = state.scrollTriggerSeq,
-                                    isTranslating = state.isTranslating,
-                                    onBlockClicked = viewModel::onTranslationBlockClicked,
-                                    onRetranslatePage = viewModel::retranslateCurrentPage
-                                )
-                            }
-
-                            RightPaneTab.QA_CHAT -> {
-                                ChatPanel(
-                                    messages = state.chatMessages,
-                                    toolCallStatus = state.toolCallStatus,
-                                    isSending = state.isSendingChat,
-                                    lassoAttachment = state.lassoAttachment,
-                                    onSendQuestion = viewModel::sendChatQuestion,
-                                    onClearLassoAttachment = viewModel::clearLassoAttachment,
-                                    onClearChat = viewModel::clearChatHistory,
-                                    onCitationPageClick = viewModel::onChatCitationClicked
-                                )
-                            }
-                        }
-                    }
-                }
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                )
             }
         }
     }
@@ -251,32 +199,157 @@ fun WorkspaceScreen(
             onSave = viewModel::saveSettings
         )
     }
+}
 
-    if (state.showLibrarySheet) {
-        DocumentLibraryDialog(
-            documents = state.documents,
-            activeDocHash = state.activeDocument?.docHash,
-            onSelectDocument = viewModel::openDocument,
-            onImportNew = {
-                viewModel.setShowLibrary(false)
-                pdfPickerLauncher.launch(arrayOf("application/pdf"))
-            },
-            onDismiss = { viewModel.setShowLibrary(false) }
-        )
+@Composable
+private fun ReaderDualPaneContent(
+    state: WorkspaceUiState,
+    onImportPdf: () -> Unit,
+    onJumpToPage: (Int) -> Unit,
+    onVisiblePagesChanged: (centerPage: Int, renderPages: List<Int>, targetWidthPx: Int) -> Unit,
+    onStrokeCommitted: (com.paperreader.data.local.InkStrokeEntity) -> Unit,
+    onStrokesErased: (List<String>) -> Unit,
+    onNormalizedTap: (pageIdx: Int, nx: Float, ny: Float) -> Unit,
+    onLassoCompleted: (pageIdx: Int, bbox: com.paperreader.domain.model.NormalizedBBox) -> Unit,
+    onUpdateSplitRatio: (Float) -> Unit,
+    onSelectRightTab: (RightPaneTab) -> Unit,
+    onTranslationBlockClicked: (String) -> Unit,
+    onRetranslatePage: () -> Unit,
+    onSendQuestion: (String) -> Unit,
+    onClearLassoAttachment: () -> Unit,
+    onClearChat: () -> Unit,
+    onCitationPageClick: (Int, String?) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    BoxWithConstraints(modifier = modifier) {
+        val totalWidthPx = with(LocalDensity.current) { maxWidth.toPx() }.coerceAtLeast(1f)
+
+        val pdfSection: @Composable (Modifier) -> Unit = { paneModifier ->
+            Box(modifier = paneModifier) {
+                PdfPane(
+                    document = state.activeDocument,
+                    currentPageIdx = state.currentPageIdx,
+                    pageBitmaps = state.pageBitmaps,
+                    pageSizes = state.pageSizes,
+                    docStrokes = state.docStrokes,
+                    toolConfig = state.toolConfig,
+                    highlightTarget = state.highlightTarget,
+                    scrollTargetPage = state.scrollTargetPage,
+                    scrollTargetNormY = state.scrollTargetNormY,
+                    scrollRequestToken = state.scrollRequestToken,
+                    onImportPdfClick = onImportPdf,
+                    onJumpToPage = onJumpToPage,
+                    onVisiblePagesChanged = onVisiblePagesChanged,
+                    onStrokeCommitted = onStrokeCommitted,
+                    onStrokesErased = onStrokesErased,
+                    onNormalizedTap = onNormalizedTap,
+                    onLassoCompleted = onLassoCompleted
+                )
+            }
+        }
+
+        val aiSection: @Composable (Modifier) -> Unit = { paneModifier ->
+            Column(
+                modifier = paneModifier.background(MaterialTheme.colorScheme.surface)
+            ) {
+                TabRow(selectedTabIndex = state.activeRightTab.ordinal) {
+                    RightPaneTab.entries.forEach { tab ->
+                        Tab(
+                            selected = state.activeRightTab == tab,
+                            onClick = { onSelectRightTab(tab) },
+                            text = {
+                                Text(
+                                    text = tab.label,
+                                    fontWeight = if (state.activeRightTab == tab) FontWeight.Bold else FontWeight.Normal
+                                )
+                            }
+                        )
+                    }
+                }
+
+                when (state.activeRightTab) {
+                    RightPaneTab.TRANSLATION -> {
+                        TranslationPane(
+                            parseStatus = state.activeDocument?.parseStatus ?: ParseStatus.PENDING,
+                            pageBlocks = state.pageBlocks,
+                            streamingTranslations = state.streamingTranslations,
+                            scrollToBlockId = state.scrollToBlockId,
+                            scrollTriggerSeq = state.scrollTriggerSeq,
+                            isTranslating = state.isTranslating,
+                            onBlockClicked = onTranslationBlockClicked,
+                            onRetranslatePage = onRetranslatePage
+                        )
+                    }
+
+                    RightPaneTab.QA_CHAT -> {
+                        ChatPanel(
+                            messages = state.chatMessages,
+                            toolCallStatus = state.toolCallStatus,
+                            isSending = state.isSendingChat,
+                            lassoAttachment = state.lassoAttachment,
+                            onSendQuestion = onSendQuestion,
+                            onClearLassoAttachment = onClearLassoAttachment,
+                            onClearChat = onClearChat,
+                            onCitationPageClick = onCitationPageClick
+                        )
+                    }
+                }
+            }
+        }
+
+        Row(modifier = Modifier.fillMaxSize()) {
+            if (state.isRightPaneCollapsed) {
+                pdfSection(Modifier.fillMaxSize())
+            } else if (!state.isPaneSwapped) {
+                // Default: Left = PDF, Right = Translation/AI
+                pdfSection(
+                    Modifier
+                        .weight(state.splitRatio)
+                        .fillMaxHeight()
+                )
+                DraggableSplitDivider(
+                    onDragDeltaPx = { dx ->
+                        onUpdateSplitRatio((state.splitRatio + dx / totalWidthPx).coerceIn(0.30f, 0.70f))
+                    }
+                )
+                aiSection(
+                    Modifier
+                        .weight(1f - state.splitRatio)
+                        .fillMaxHeight()
+                )
+            } else {
+                // Swapped: Left = Translation/AI, Right = PDF
+                aiSection(
+                    Modifier
+                        .weight(1f - state.splitRatio)
+                        .fillMaxHeight()
+                )
+                DraggableSplitDivider(
+                    onDragDeltaPx = { dx ->
+                        onUpdateSplitRatio((state.splitRatio - dx / totalWidthPx).coerceIn(0.30f, 0.70f))
+                    }
+                )
+                pdfSection(
+                    Modifier
+                        .weight(state.splitRatio)
+                        .fillMaxHeight()
+                )
+            }
+        }
     }
 }
 
 @Composable
-private fun WorkspaceTopToolbar(
+private fun ReaderTopToolbar(
     state: WorkspaceUiState,
-    onOpenLibrary: () -> Unit,
-    onImportPdf: () -> Unit,
+    onBackToLibrary: () -> Unit,
     onSelectTool: (InkTool) -> Unit,
     onSelectColor: (Int) -> Unit,
     onUpdateBrushSize: (Float) -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onTriggerParse: () -> Unit,
+    onSwapPanes: () -> Unit,
     onToggleRightPane: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
@@ -292,16 +365,34 @@ private fun WorkspaceTopToolbar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                // Library & Import
-                IconButton(onClick = onOpenLibrary) {
-                    Icon(Icons.Default.FolderOpen, contentDescription = "论文库")
-                }
-                IconButton(onClick = onImportPdf) {
-                    Icon(Icons.Default.UploadFile, contentDescription = "导入 PDF")
+                // Back to Zotero Library
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onBackToLibrary)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "返回论文库",
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "论文库",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
 
                 // Active Document Title
@@ -311,7 +402,7 @@ private fun WorkspaceTopToolbar(
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.width(150.dp)
+                    modifier = Modifier.width(140.dp)
                 )
 
                 VerticalDivider(modifier = Modifier.height(26.dp))
@@ -342,7 +433,7 @@ private fun WorkspaceTopToolbar(
                     onClick = { onSelectTool(InkTool.LASSO) }
                 )
 
-                // Color Swatches (for Pen / Highlighter)
+                // Color Swatches & Brush Size Slider
                 if (state.toolConfig.tool == InkTool.PEN || state.toolConfig.tool == InkTool.HIGHLIGHTER) {
                     val palette = if (state.toolConfig.tool == InkTool.HIGHLIGHTER) {
                         HighlighterColorPalette
@@ -371,7 +462,6 @@ private fun WorkspaceTopToolbar(
                         }
                     }
 
-                    // Stroke Width Slider
                     val valueRange = if (state.toolConfig.tool == InkTool.HIGHLIGHTER) {
                         0.012f..0.040f
                     } else {
@@ -381,7 +471,7 @@ private fun WorkspaceTopToolbar(
                         value = state.toolConfig.activeNormalizedSize.coerceIn(valueRange.start, valueRange.endInclusive),
                         onValueChange = onUpdateBrushSize,
                         valueRange = valueRange,
-                        modifier = Modifier.width(86.dp)
+                        modifier = Modifier.width(82.dp)
                     )
                 }
 
@@ -395,7 +485,7 @@ private fun WorkspaceTopToolbar(
 
                 VerticalDivider(modifier = Modifier.height(26.dp))
 
-                // MinerU Parse Status Indicator
+                // MinerU Parse Status Pill
                 if (state.activeDocument != null) {
                     ParseStatusChip(
                         status = state.activeDocument.parseStatus,
@@ -403,11 +493,19 @@ private fun WorkspaceTopToolbar(
                     )
                 }
 
-                // Collapse / Expand Right Pane
+                // Swap Left/Right Panes Button
+                StylusToolChip(
+                    selected = state.isPaneSwapped,
+                    icon = Icons.Default.SwapHoriz,
+                    label = "互换左右",
+                    onClick = onSwapPanes
+                )
+
+                // Collapse / Expand AI Pane
                 IconButton(onClick = onToggleRightPane) {
                     Icon(
                         imageVector = if (state.isRightPaneCollapsed) Icons.Default.OpenInFull else Icons.Default.CloseFullscreen,
-                        contentDescription = if (state.isRightPaneCollapsed) "展开右侧译文/问答栏" else "收起右侧栏"
+                        contentDescription = if (state.isRightPaneCollapsed) "展开译文/问答栏" else "收起译文/问答栏"
                     )
                 }
 
@@ -523,75 +621,4 @@ private fun DraggableSplitDivider(onDragDeltaPx: (Float) -> Unit) {
                 .background(MaterialTheme.colorScheme.outline)
         )
     }
-}
-
-@Composable
-private fun DocumentLibraryDialog(
-    documents: List<DocumentEntity>,
-    activeDocHash: String?,
-    onSelectDocument: (DocumentEntity) -> Unit,
-    onImportNew: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("本地论文库 (${documents.size})") },
-        text = {
-            if (documents.isEmpty()) {
-                Text("尚未导入任何论文 PDF，点击下方按钮导入。")
-            } else {
-                LazyColumn(
-                    modifier = Modifier.height(320.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    items(documents, key = { it.docHash }) { doc ->
-                        val selected = doc.docHash == activeDocHash
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onSelectDocument(doc) }
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Icon(
-                                    Icons.Default.Description,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = doc.title,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = "共 ${doc.pageCount} 页 · 上次读至第 ${doc.lastReadPage + 1} 页 · 状态: ${doc.parseStatus}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onImportNew) {
-                Text("导入新 PDF")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("关闭")
-            }
-        }
-    )
 }

@@ -10,6 +10,21 @@ import androidx.sqlite.db.SupportSQLiteQuery
 import kotlinx.coroutines.flow.Flow
 
 @Dao
+interface CollectionDao {
+    @Query("SELECT * FROM collections ORDER BY name COLLATE NOCASE ASC")
+    fun observeAll(): Flow<List<CollectionEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(collection: CollectionEntity)
+
+    @Query("UPDATE collections SET name = :name WHERE collectionId = :collectionId")
+    suspend fun rename(collectionId: String, name: String)
+
+    @Query("DELETE FROM collections WHERE collectionId = :collectionId")
+    suspend fun deleteById(collectionId: String)
+}
+
+@Dao
 interface DocumentDao {
     @Query("SELECT * FROM documents ORDER BY updatedAt DESC")
     fun observeAll(): Flow<List<DocumentEntity>>
@@ -31,6 +46,35 @@ interface DocumentDao {
 
     @Query("UPDATE documents SET lastReadPage = :pageIdx, updatedAt = :updatedAt WHERE docHash = :docHash")
     suspend fun updateLastReadPage(docHash: String, pageIdx: Int, updatedAt: Long)
+
+    @Query("UPDATE documents SET isStarred = :isStarred WHERE docHash = :docHash")
+    suspend fun updateStarred(docHash: String, isStarred: Boolean)
+
+    @Query("UPDATE documents SET collectionId = :collectionId WHERE docHash = :docHash")
+    suspend fun updateCollection(docHash: String, collectionId: String?)
+
+    @Query("UPDATE documents SET collectionId = NULL WHERE collectionId = :collectionId")
+    suspend fun clearCollectionReference(collectionId: String)
+
+    @Query(
+        """
+        UPDATE documents
+        SET title = :title, authors = :authors, venue = :venue, year = :year,
+            doi = :doi, tagsJson = :tagsJson, collectionId = :collectionId, notes = :notes
+        WHERE docHash = :docHash
+        """
+    )
+    suspend fun updateMetadata(
+        docHash: String,
+        title: String,
+        authors: String,
+        venue: String,
+        year: String,
+        doi: String,
+        tagsJson: String,
+        collectionId: String?,
+        notes: String
+    )
 
     @Query("DELETE FROM documents WHERE docHash = :docHash")
     suspend fun deleteByHash(docHash: String)
@@ -139,11 +183,17 @@ suspend fun PaperBlockDao.searchFullText(
 
 @Dao
 interface InkStrokeDao {
+    @Query("SELECT * FROM ink_strokes WHERE docHash = :docHash ORDER BY pageIdx ASC, createdAt ASC")
+    fun observeDocStrokes(docHash: String): Flow<List<InkStrokeEntity>>
+
     @Query("SELECT * FROM ink_strokes WHERE docHash = :docHash AND pageIdx = :pageIdx ORDER BY createdAt ASC")
     fun observePageStrokes(docHash: String, pageIdx: Int): Flow<List<InkStrokeEntity>>
 
     @Query("SELECT * FROM ink_strokes WHERE docHash = :docHash AND pageIdx = :pageIdx ORDER BY createdAt ASC")
     suspend fun getPageStrokes(docHash: String, pageIdx: Int): List<InkStrokeEntity>
+
+    @Query("SELECT * FROM ink_strokes WHERE strokeId IN (:strokeIds)")
+    suspend fun getByIds(strokeIds: List<String>): List<InkStrokeEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(stroke: InkStrokeEntity)

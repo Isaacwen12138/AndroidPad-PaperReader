@@ -19,7 +19,15 @@ object BlockType {
     const val IMAGE = "image"
 }
 
-// 1. 文档主表
+// 0. 论文库文件夹（Zotero Collections）
+@Entity(tableName = "collections")
+data class CollectionEntity(
+    @PrimaryKey val collectionId: String,
+    val name: String,
+    val createdAt: Long
+)
+
+// 1. 文档主表（含 Zotero 风格元数据）
 @Entity(tableName = "documents")
 data class DocumentEntity(
     @PrimaryKey val docHash: String,
@@ -30,10 +38,19 @@ data class DocumentEntity(
     val mineruTaskId: String? = null,
     val glossaryJson: String? = null,
     val lastReadPage: Int = 0,
-    val updatedAt: Long
+    val updatedAt: Long,
+    val authors: String = "",
+    val venue: String = "",
+    val year: String = "",
+    val doi: String = "",
+    val tagsJson: String = "[]",
+    val collectionId: String? = null,
+    val isStarred: Boolean = false,
+    val notes: String = "",
+    val createdAt: Long = 0L
 )
 
-// 2. MinerU 结构化内容块表（同步维护 FTS5 虚表 paper_blocks_fts）
+// 2. MinerU 结构化内容块表（同步维护 FTS5/FTS4 虚表 paper_blocks_fts）
 @Entity(
     tableName = "paper_blocks",
     indices = [Index(value = ["docHash", "pageIdx"])]

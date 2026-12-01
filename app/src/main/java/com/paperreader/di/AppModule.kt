@@ -3,6 +3,7 @@ package com.paperreader.di
 import android.content.Context
 import androidx.room.Room
 import com.paperreader.data.local.ChatMessageDao
+import com.paperreader.data.local.CollectionDao
 import com.paperreader.data.local.DocumentDao
 import com.paperreader.data.local.InkStrokeDao
 import com.paperreader.data.local.PaperBlockDao
@@ -29,10 +30,14 @@ object AppModule {
             PaperReaderDatabase::class.java,
             PaperReaderDatabase.DB_NAME
         )
+            .addMigrations(PaperReaderDatabase.MIGRATION_1_2)
             .addCallback(PaperReaderDatabase.FTS_CALLBACK)
             .fallbackToDestructiveMigration()
             .build()
     }
+
+    @Provides
+    fun provideCollectionDao(db: PaperReaderDatabase): CollectionDao = db.collectionDao()
 
     @Provides
     fun provideDocumentDao(db: PaperReaderDatabase): DocumentDao = db.documentDao()

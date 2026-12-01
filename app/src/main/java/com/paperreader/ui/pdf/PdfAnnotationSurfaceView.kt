@@ -8,15 +8,18 @@ import android.graphics.BlendMode
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.os.Build
 import android.view.GestureDetector
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.widget.FrameLayout
+import android.widget.OverScroller
 import androidx.ink.authoring.InProgressStrokeId
 import androidx.ink.authoring.InProgressStrokesFinishedListener
 import androidx.ink.authoring.InProgressStrokesView
@@ -32,106 +35,143 @@ import com.paperreader.domain.model.InkTool
 import com.paperreader.domain.model.InkToolConfig
 import com.paperreader.domain.model.NormalizedBBox
 import com.paperreader.domain.model.PageTransformState
+import com.paperreader.domain.model.PdfDocumentLayout
 import com.paperreader.domain.model.RenderableInkStroke
 import java.util.UUID
 import kotlin.math.abs
 
+private data class ActiveWetStrokeMeta(
+    val pageIdx: Int,
+    val tool: InkTool,
+    val colorArgb: Int,
+    val normalizedSize: Float,
+    val screenToNormalizedMatrix: Matrix,
+    val pageAspectRatio: Float
+)
+
 /**
- * 原页触控笔批注四层叠加核心视图（FrameLayout 容器）：
- * - Layer 1: PDF 底层高清 Bitmap（Pdfium 渲染，支持双指缩放与平移）
- * - Layer 2: 语义高亮层（双栏联动时的 bbox 脉冲高亮框）
- * - Layer 3: 干墨层（Dry Ink，使用 Jetpack Ink CanvasStrokeRenderer + 统一 pageTransformMatrix 渲染；荧光笔采用 BlendMode.MULTIPLY）
- * - Layer 4: 湿墨层（Wet Ink，Jetpack Ink InProgressStrokesView + MotionEventPredictor 实时低延迟落笔）
+ * 多页连续纵向滚动 + 原页触控笔四层叠加批注核心视图：
+ * - Layer 1: Pdfium 连续多页高清画布（自由上下拖动、惯性滚动、双指缩放平移）
+ * - Layer 2: 语义高亮层（双栏联动脉冲高亮框）
+ * - Layer 3: 干墨层（Dry Ink，先 canvas.concat(inkToScreen) 再调用 CanvasStrokeRenderer.draw，
+ *            彻底锁定在 PDF 页面上，任意拖动/缩放零偏移；荧光笔采用 BlendMode.MULTIPLY）
+ * - Layer 4: 湿墨层（Jetpack Ink InProgressStrokesView + MotionEventPredictor）
  *
- * 手笔分离强制契约：
- * - 仅 MotionEvent.TOOL_TYPE_STYLUS（及触控笔尾端 TOOL_TYPE_ERASER）触发书写/擦除/AI 套索
- * - MotionEvent.TOOL_TYPE_FINGER 专职处理翻页、单指平移、双指缩放与点击联动，手掌搭屏完全屏蔽书写
+ * 手笔分离 & 触控笔按键橡皮契约：
+ * - 仅 TOOL_TYPE_STYLUS / TOOL_TYPE_ERASER 触发书写/即时擦除/AI 套索
+ * - 按住触控笔侧键（BUTTON_STYLUS_PRIMARY/SECONDARY/SECONDARY 或 KEYCODE_STYLUS_BUTTON_*）即时切换橡皮擦，
+ *   松开即刻恢复当前所选的笔/荧光笔
+ * - TOOL_TYPE_FINGER 专职自由上下拖动、平移、双指缩放与点击联动，手掌搭屏完全屏蔽
  */
 @SuppressLint("ViewConstructor")
 class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
 
-    // Callbacks into Compose / ViewModel
     var onStrokeCommitted: ((InkStrokeEntity) -> Unit)? = null
     var onStrokesErased: ((List<String>) -> Unit)? = null
-    var onNormalizedTap: ((Float, Float) -> Unit)? = null
-    var onPageSwipeDelta: ((Int) -> Unit)? = null
-    var onLassoCompleted: ((NormalizedBBox) -> Unit)? = null
+    var onNormalizedTap: ((pageIdx: Int, nx: Float, ny: Float) -> Unit)? = null
+    var onLassoCompleted: ((pageIdx: Int, bbox: NormalizedBBox) -> Unit)? = null
+    var onVisiblePagesChanged: ((centerPage: Int, renderPages: List<Int>, targetWidthPx: Int) -> Unit)? = null
     var onZoomScaleChanged: ((Float) -> Unit)? = null
-    var onRequestHighResBitmap: ((Int) -> Unit)? = null
+    var onBarrelEraserActiveChanged: ((Boolean) -> Unit)? = null
 
     private var currentDocHash: String = ""
-    private var currentPageIdx: Int = 0
-    private var pdfBitmap: Bitmap? = null
+    private var pageBitmaps: Map<Int, Bitmap> = emptyMap()
     private var toolConfig: InkToolConfig = InkToolConfig()
-    private var transformState: PageTransformState = PageTransformState()
+    private var layout: PdfDocumentLayout = PdfDocumentLayout(
+        horizontalMarginPx = dpToPx(14f),
+        pageGapPx = dpToPx(14f),
+        verticalPaddingPx = dpToPx(16f)
+    )
 
-    // Dry strokes reconstructed in isotropic ink space [0,1000] x [0,1000*aspect]
+    // Dry strokes grouped by pageIdx in isotropic ink space [0,1000] x [0,1000*aspect]
     private var persistedEntities: List<InkStrokeEntity> = emptyList()
-    private var dryStrokes: MutableList<RenderableInkStroke> = mutableListOf()
+    private val dryStrokesByPage = mutableMapOf<Int, MutableList<RenderableInkStroke>>()
 
     // Highlight pulse animation state (Layer 2)
     private var activeHighlight: HighlightTarget? = null
     private var highlightPulseAlpha: Float = 0f
     private var highlightAnimator: ValueAnimator? = null
 
-    // Active stylus state
+    // Programmatic scroll tracking
+    private var lastScrollRequestToken: Long = 0L
+
+    // Active stylus & barrel-button state
     private var activeStylusPointerId: Int = MotionEvent.INVALID_POINTER_ID
     private var activeWetStrokeId: InProgressStrokeId? = null
-    private var activeWetTool: InkTool = InkTool.PEN
-    private var activeWetColorArgb: Int = 0
-    private var activeWetNormalizedSize: Float = 0.0035f
+    private val wetStrokeMetaById = mutableMapOf<InProgressStrokeId, ActiveWetStrokeMeta>()
+    private var isHardwareKeyBarrelHeld: Boolean = false
+    private var isBarrelEraserUiActive: Boolean = false
 
-    // Eraser gesture state
+    // Instant eraser state
     private var isErasing: Boolean = false
-    private var lastEraserInkX: Float = 0f
-    private var lastEraserInkY: Float = 0f
+    private var eraserCursorX: Float = -1000f
+    private var eraserCursorY: Float = -1000f
+    private var showEraserCursor: Boolean = false
+    private var lastEraserScreenX: Float = 0f
+    private var lastEraserScreenY: Float = 0f
     private val eraserTrailPath = Path()
     private val pendingErasedStrokeIds = linkedSetOf<String>()
 
-    // AI Lasso gesture state
+    // AI Lasso state
     private var isLassoing: Boolean = false
+    private var lassoPageIdx: Int = 0
     private val lassoScreenPoints = mutableListOf<Pair<Float, Float>>()
     private val lassoPath = Path()
 
-    // Layer 1-3 Canvas View
+    // Layer 1-3 Canvas View + Layer 4 Wet Ink View
     private val baseLayersView = BaseLayersView(context)
-
-    // Layer 4 Wet Ink View (Jetpack Ink)
     private val inProgressStrokesView = InProgressStrokesView(context)
     private val motionEventPredictor: MotionEventPredictor
     private val canvasStrokeRenderer: CanvasStrokeRenderer = CanvasStrokeRenderer.create()
 
-    // Finger-only gesture detectors
+    // Finger scroll/zoom/fling
+    private val overScroller = OverScroller(context)
     private val scaleGestureDetector: ScaleGestureDetector
     private val fingerGestureDetector: GestureDetector
-    private var lastRequestedBitmapWidth: Int = 0
+    private var lastNotifiedCenterPage: Int = -1
+    private var lastNotifiedRenderRange: IntRange = IntRange.EMPTY
+    private var lastNotifiedRenderWidth: Int = 0
+
+    private val flingRunnable = object : Runnable {
+        override fun run() {
+            if (overScroller.computeScrollOffset()) {
+                val (cx, cy) = layout.clampedScroll(
+                    overScroller.currX.toFloat(),
+                    overScroller.currY.toFloat()
+                )
+                layout = layout.copy(scrollX = cx, scrollY = cy)
+                baseLayersView.invalidate()
+                notifyVisiblePagesIfNeeded()
+                postOnAnimation(this)
+            }
+        }
+    }
 
     private val finishedStrokesListener = object : InProgressStrokesFinishedListener {
         override fun onStrokesFinished(strokes: Map<InProgressStrokeId, Stroke>) {
-            val screenToNormalized = transformState.buildScreenToNormalizedMatrix()
-            val aspect = transformState.pageAspectRatio
+            for ((strokeId, finishedScreenStroke) in strokes) {
+                val meta = wetStrokeMetaById.remove(strokeId) ?: continue
+                if (currentDocHash.isBlank()) continue
 
-            for ((_, finishedScreenStroke) in strokes) {
                 val normalizedPoints = InkStrokeSerializer.extractNormalizedPointsFromScreenStroke(
                     screenStroke = finishedScreenStroke,
-                    screenToNormalizedMatrix = screenToNormalized
+                    screenToNormalizedMatrix = meta.screenToNormalizedMatrix
                 )
-                if (normalizedPoints.isEmpty() || currentDocHash.isBlank()) continue
+                if (normalizedPoints.isEmpty()) continue
 
                 val entity = InkStrokeEntity(
                     strokeId = UUID.randomUUID().toString(),
                     docHash = currentDocHash,
-                    pageIdx = currentPageIdx,
-                    toolType = if (activeWetTool == InkTool.HIGHLIGHTER) InkTool.HIGHLIGHTER.name else InkTool.PEN.name,
-                    colorArgb = activeWetColorArgb,
-                    brushSize = activeWetNormalizedSize,
+                    pageIdx = meta.pageIdx,
+                    toolType = if (meta.tool == InkTool.HIGHLIGHTER) InkTool.HIGHLIGHTER.name else InkTool.PEN.name,
+                    colorArgb = meta.colorArgb,
+                    brushSize = meta.normalizedSize,
                     strokeDataBlob = InkStrokeSerializer.serializePoints(normalizedPoints),
                     createdAt = System.currentTimeMillis()
                 )
 
-                // Immediately insert provisional dry stroke so transition from Wet -> Dry is flicker-free
-                InkStrokeSerializer.toRenderableStroke(entity, aspect)?.let { renderable ->
-                    dryStrokes.add(renderable)
+                InkStrokeSerializer.toRenderableStroke(entity, meta.pageAspectRatio)?.let { renderable ->
+                    dryStrokesByPage.getOrPut(meta.pageIdx) { mutableListOf() }.add(renderable)
                 }
                 baseLayersView.invalidate()
                 onStrokeCommitted?.invoke(entity)
@@ -142,17 +182,13 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
     }
 
     init {
-        setBackgroundColor(Color.parseColor("#ECEFF4"))
+        setBackgroundColor(Color.parseColor("#E6EAF0"))
         clipChildren = true
+        isFocusable = true
+        isFocusableInTouchMode = true
 
-        addView(
-            baseLayersView,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
-        )
-        addView(
-            inProgressStrokesView,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
-        )
+        addView(baseLayersView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(inProgressStrokesView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         inProgressStrokesView.addFinishedStrokesListener(finishedStrokesListener)
         motionEventPredictor = MotionEventPredictor.newInstance(this)
@@ -160,34 +196,34 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
         scaleGestureDetector = ScaleGestureDetector(
             context,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                    overScroller.forceFinished(true)
+                    return true
+                }
+
                 override fun onScale(detector: ScaleGestureDetector): Boolean {
-                    val oldScale = transformState.zoomScale
+                    val oldScale = layout.zoomScale
                     val newScale = (oldScale * detector.scaleFactor)
                         .coerceIn(PageTransformState.MIN_ZOOM, PageTransformState.MAX_ZOOM)
                     if (abs(newScale - oldScale) < 0.001f) return false
 
                     val focusX = detector.focusX
                     val focusY = detector.focusY
-                    val centerX = transformState.viewportWidthPx * 0.5f
-                    val centerY = transformState.viewportHeightPx * 0.5f
                     val ratio = newScale / oldScale
 
-                    val rawPanX = (focusX - centerX) - (focusX - centerX - transformState.panOffsetX) * ratio
-                    val rawPanY = (focusY - centerY) - (focusY - centerY - transformState.panOffsetY) * ratio
-                    val (clampedX, clampedY) = transformState.clampedPan(rawPanX, rawPanY, newScale)
+                    val centerX = layout.viewportWidthPx * 0.5f
+                    val newScrollX = (layout.scrollX + (focusX - centerX)) * ratio - (focusX - centerX)
+                    val newScrollY = (layout.scrollY + focusY) * ratio - focusY
+                    val (cx, cy) = layout.clampedScroll(newScrollX, newScrollY, newScale)
 
-                    transformState = transformState.copy(
-                        zoomScale = newScale,
-                        panOffsetX = clampedX,
-                        panOffsetY = clampedY
-                    )
+                    layout = layout.copy(zoomScale = newScale, scrollX = cx, scrollY = cy)
                     baseLayersView.invalidate()
                     onZoomScaleChanged?.invoke(newScale)
                     return true
                 }
 
                 override fun onScaleEnd(detector: ScaleGestureDetector) {
-                    requestCrispBitmapIfNeeded()
+                    notifyVisiblePagesIfNeeded(forceRenderRequest = true)
                 }
             }
         )
@@ -195,7 +231,10 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
         fingerGestureDetector = GestureDetector(
             context,
             object : GestureDetector.SimpleOnGestureListener() {
-                override fun onDown(e: MotionEvent): Boolean = true
+                override fun onDown(e: MotionEvent): Boolean {
+                    overScroller.forceFinished(true)
+                    return true
+                }
 
                 override fun onScroll(
                     e1: MotionEvent?,
@@ -204,16 +243,13 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
                     distanceY: Float
                 ): Boolean {
                     if (scaleGestureDetector.isInProgress) return false
-                    if (transformState.zoomScale <= 1.02f) return false
-                    val (clampedX, clampedY) = transformState.clampedPan(
-                        transformState.panOffsetX - distanceX,
-                        transformState.panOffsetY - distanceY
+                    val (cx, cy) = layout.clampedScroll(
+                        layout.scrollX + distanceX,
+                        layout.scrollY + distanceY
                     )
-                    transformState = transformState.copy(
-                        panOffsetX = clampedX,
-                        panOffsetY = clampedY
-                    )
+                    layout = layout.copy(scrollX = cx, scrollY = cy)
                     baseLayersView.invalidate()
+                    notifyVisiblePagesIfNeeded()
                     return true
                 }
 
@@ -223,127 +259,132 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
                     velocityX: Float,
                     velocityY: Float
                 ): Boolean {
-                    if (transformState.zoomScale > 1.08f) return false
-                    val dx = e2.x - (e1?.x ?: e2.x)
-                    val dy = e2.y - (e1?.y ?: e2.y)
-                    if (abs(dx) > abs(dy) && abs(dx) > 100f && abs(velocityX) > 350f) {
-                        onPageSwipeDelta?.invoke(if (dx < 0) 1 else -1)
-                        return true
-                    }
-                    return false
+                    if (scaleGestureDetector.isInProgress) return false
+                    overScroller.forceFinished(true)
+                    val maxX = layout.maxScrollX().toInt()
+                    val maxY = layout.maxScrollY().toInt()
+                    overScroller.fling(
+                        layout.scrollX.toInt(),
+                        layout.scrollY.toInt(),
+                        (-velocityX).toInt(),
+                        (-velocityY).toInt(),
+                        -maxX,
+                        maxX,
+                        0,
+                        maxY
+                    )
+                    postOnAnimation(flingRunnable)
+                    return true
                 }
 
                 override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-                    val pageRect = transformState.computePageRect()
-                    if (!pageRect.contains(e.x, e.y)) return false
+                    val pageIdx = layout.findPageAtScreenPoint(e.x, e.y) ?: return false
                     val (nx, ny) = InkCoordinateMapper.mapPointWithMatrix(
                         e.x,
                         e.y,
-                        transformState.buildScreenToNormalizedMatrix()
+                        layout.buildScreenToNormalizedMatrix(pageIdx)
                     )
                     if (nx in 0f..1f && ny in 0f..1f) {
-                        onNormalizedTap?.invoke(nx, ny)
+                        onNormalizedTap?.invoke(pageIdx, nx, ny)
                         return true
                     }
                     return false
                 }
 
                 override fun onDoubleTap(e: MotionEvent): Boolean {
-                    val targetScale = if (transformState.zoomScale > 1.35f) 1f else 2.0f
-                    val (newPanX, newPanY) = if (targetScale == 1f) {
-                        0f to 0f
-                    } else {
-                        val centerX = transformState.viewportWidthPx * 0.5f
-                        val centerY = transformState.viewportHeightPx * 0.5f
-                        val ratio = targetScale / transformState.zoomScale
-                        val rawX = (e.x - centerX) - (e.x - centerX - transformState.panOffsetX) * ratio
-                        val rawY = (e.y - centerY) - (e.y - centerY - transformState.panOffsetY) * ratio
-                        transformState.clampedPan(rawX, rawY, targetScale)
-                    }
-                    transformState = transformState.copy(
-                        zoomScale = targetScale,
-                        panOffsetX = newPanX,
-                        panOffsetY = newPanY
-                    )
+                    overScroller.forceFinished(true)
+                    val oldScale = layout.zoomScale
+                    val targetScale = if (oldScale > 1.35f) 1f else 2.0f
+                    val ratio = targetScale / oldScale
+                    val centerX = layout.viewportWidthPx * 0.5f
+                    val rawX = if (targetScale == 1f) 0f else (layout.scrollX + (e.x - centerX)) * ratio - (e.x - centerX)
+                    val rawY = (layout.scrollY + e.y) * ratio - e.y
+                    val (cx, cy) = layout.clampedScroll(rawX, rawY, targetScale)
+                    layout = layout.copy(zoomScale = targetScale, scrollX = cx, scrollY = cy)
                     baseLayersView.invalidate()
                     onZoomScaleChanged?.invoke(targetScale)
-                    requestCrispBitmapIfNeeded()
+                    notifyVisiblePagesIfNeeded(forceRenderRequest = true)
                     return true
                 }
             }
         )
     }
 
+    private fun dpToPx(dp: Float): Float = dp * resources.displayMetrics.density
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w > 0 && h > 0) {
-            val updated = transformState.copy(
-                viewportWidthPx = w.toFloat(),
-                viewportHeightPx = h.toFloat()
-            )
-            val (cx, cy) = updated.clampedPan(updated.panOffsetX, updated.panOffsetY)
-            transformState = updated.copy(panOffsetX = cx, panOffsetY = cy)
+            val updated = layout.copy(viewportWidthPx = w.toFloat(), viewportHeightPx = h.toFloat())
+            val (cx, cy) = updated.clampedScroll(updated.scrollX, updated.scrollY)
+            layout = updated.copy(scrollX = cx, scrollY = cy)
             baseLayersView.invalidate()
-            requestCrispBitmapIfNeeded()
+            notifyVisiblePagesIfNeeded(forceRenderRequest = true)
         }
     }
 
     override fun onDetachedFromWindow() {
+        removeCallbacks(flingRunnable)
+        overScroller.forceFinished(true)
         highlightAnimator?.cancel()
         inProgressStrokesView.removeFinishedStrokesListener(finishedStrokesListener)
         super.onDetachedFromWindow()
     }
 
-    fun updatePageContent(
+    fun updateDocumentState(
         docHash: String,
-        pageIdx: Int,
-        bitmap: Bitmap?,
-        pageWidthPt: Float,
-        pageHeightPt: Float
+        pageCount: Int,
+        pageSizes: Map<Int, PdfPageSize>,
+        bitmaps: Map<Int, Bitmap>,
+        initialPageIdx: Int
     ) {
-        val pageChanged = docHash != currentDocHash || pageIdx != currentPageIdx
+        val docChanged = docHash != currentDocHash
+        val sizesChanged = pageSizes != layout.pageSizes || pageCount != layout.pageCount
+
         currentDocHash = docHash
-        currentPageIdx = pageIdx
-        pdfBitmap = bitmap
+        pageBitmaps = bitmaps
 
-        val aspectChanged = abs(transformState.pageWidthPt - pageWidthPt) > 0.5f ||
-            abs(transformState.pageHeightPt - pageHeightPt) > 0.5f
-
-        transformState = if (pageChanged) {
+        if (docChanged) {
+            overScroller.forceFinished(true)
             inProgressStrokesView.cancelUnfinishedStrokes()
+            wetStrokeMetaById.clear()
             activeWetStrokeId = null
             activeStylusPointerId = MotionEvent.INVALID_POINTER_ID
             isErasing = false
             isLassoing = false
             lassoPath.reset()
             eraserTrailPath.reset()
-            lastRequestedBitmapWidth = 0
-            transformState.copy(
-                pageWidthPt = pageWidthPt.coerceAtLeast(1f),
-                pageHeightPt = pageHeightPt.coerceAtLeast(1f),
+            lastNotifiedCenterPage = -1
+            lastNotifiedRenderRange = IntRange.EMPTY
+            lastNotifiedRenderWidth = 0
+
+            val newLayout = layout.copy(
+                pageCount = pageCount,
+                pageSizes = pageSizes,
                 zoomScale = 1f,
-                panOffsetX = 0f,
-                panOffsetY = 0f
-            ).also {
-                onZoomScaleChanged?.invoke(1f)
-            }
-        } else {
-            transformState.copy(
-                pageWidthPt = pageWidthPt.coerceAtLeast(1f),
-                pageHeightPt = pageHeightPt.coerceAtLeast(1f)
+                scrollX = 0f,
+                scrollY = 0f
             )
+            val initY = newLayout.targetScrollYForPage(initialPageIdx, 0f)
+            layout = newLayout.copy(scrollY = initY)
+            onZoomScaleChanged?.invoke(1f)
+            rebuildAllDryStrokes()
+            notifyVisiblePagesIfNeeded(forceRenderRequest = true)
+        } else if (sizesChanged) {
+            val updated = layout.copy(pageCount = pageCount, pageSizes = pageSizes)
+            val (cx, cy) = updated.clampedScroll(updated.scrollX, updated.scrollY)
+            layout = updated.copy(scrollX = cx, scrollY = cy)
+            rebuildAllDryStrokes()
+            notifyVisiblePagesIfNeeded()
         }
 
-        if (aspectChanged) {
-            rebuildDryStrokes()
-        }
         baseLayersView.invalidate()
     }
 
     fun updatePersistedStrokes(entities: List<InkStrokeEntity>) {
         if (entities == persistedEntities) return
         persistedEntities = entities
-        rebuildDryStrokes()
+        rebuildAllDryStrokes()
         baseLayersView.invalidate()
     }
 
@@ -359,7 +400,7 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
 
         activeHighlight = target
         highlightAnimator?.cancel()
-        if (target == null || target.pageIdx != currentPageIdx) {
+        if (target == null) {
             highlightPulseAlpha = 0f
             baseLayersView.invalidate()
             return
@@ -375,39 +416,132 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
         }
     }
 
+    fun scrollToPageIfRequested(pageIdx: Int, normalizedY: Float, requestToken: Long) {
+        if (requestToken == 0L || requestToken == lastScrollRequestToken) return
+        lastScrollRequestToken = requestToken
+        overScroller.forceFinished(true)
+        val targetY = layout.targetScrollYForPage(pageIdx, normalizedY)
+        layout = layout.copy(scrollY = targetY)
+        baseLayersView.invalidate()
+        notifyVisiblePagesIfNeeded(forceRenderRequest = true)
+    }
+
     fun resetZoom() {
-        transformState = transformState.copy(zoomScale = 1f, panOffsetX = 0f, panOffsetY = 0f)
+        overScroller.forceFinished(true)
+        val centerPage = layout.centerPageIndex()
+        val updated = layout.copy(zoomScale = 1f, scrollX = 0f)
+        val targetY = updated.targetScrollYForPage(centerPage, 0f)
+        layout = updated.copy(scrollY = targetY)
         baseLayersView.invalidate()
         onZoomScaleChanged?.invoke(1f)
-        requestCrispBitmapIfNeeded()
+        notifyVisiblePagesIfNeeded(forceRenderRequest = true)
     }
 
-    private fun rebuildDryStrokes() {
-        val aspect = transformState.pageAspectRatio
-        val rebuilt = mutableListOf<RenderableInkStroke>()
+    private fun rebuildAllDryStrokes() {
+        dryStrokesByPage.clear()
         for (entity in persistedEntities) {
-            if (entity.pageIdx == currentPageIdx && entity.docHash == currentDocHash) {
-                InkStrokeSerializer.toRenderableStroke(entity, aspect)?.let { rebuilt.add(it) }
+            if (entity.docHash != currentDocHash) continue
+            val aspect = layout.pageAspectRatio(entity.pageIdx)
+            InkStrokeSerializer.toRenderableStroke(entity, aspect)?.let { renderable ->
+                dryStrokesByPage.getOrPut(entity.pageIdx) { mutableListOf() }.add(renderable)
             }
         }
-        dryStrokes = rebuilt
     }
 
-    private fun requestCrispBitmapIfNeeded() {
-        val displayW = transformState.computePageRect().width().toInt()
-        if (displayW <= 0) return
-        val desired = (displayW * 1.5f).toInt().coerceIn(800, 2600)
-        if (abs(desired - lastRequestedBitmapWidth) >= 220) {
-            lastRequestedBitmapWidth = desired
-            onRequestHighResBitmap?.invoke(desired)
+    private fun notifyVisiblePagesIfNeeded(forceRenderRequest: Boolean = false) {
+        if (layout.pageCount <= 0 || layout.viewportWidthPx <= 0f) return
+        val centerPage = layout.centerPageIndex()
+        val renderRange = layout.visiblePageRange(bufferPages = 1)
+        val desiredWidth = (layout.basePageWidth() * layout.zoomScale * 1.45f)
+            .toInt()
+            .coerceIn(800, 2400)
+
+        val widthDelta = abs(desiredWidth - lastNotifiedRenderWidth)
+        if (forceRenderRequest ||
+            centerPage != lastNotifiedCenterPage ||
+            renderRange != lastNotifiedRenderRange ||
+            widthDelta >= 220
+        ) {
+            lastNotifiedCenterPage = centerPage
+            lastNotifiedRenderRange = renderRange
+            lastNotifiedRenderWidth = desiredWidth
+            onVisiblePagesChanged?.invoke(centerPage, renderRange.toList(), desiredWidth)
         }
     }
 
-    /**
-     * 核心手笔分流入口：
-     * - 检测指针 ToolType：TOOL_TYPE_STYLUS / TOOL_TYPE_ERASER 进入触控笔批注管线
-     * - TOOL_TYPE_FINGER 进入缩放/平移/翻页/点击联动管线（手掌搭屏完全屏蔽书写）
-     */
+    // --- Stylus barrel button detection (vivo Pencil / S-Pen / standard Android Stylus) ---
+
+    private fun isStylusBarrelButtonPressed(event: MotionEvent): Boolean {
+        val state = event.buttonState
+        val motionButtonHeld = (state and (
+            MotionEvent.BUTTON_STYLUS_PRIMARY or
+                MotionEvent.BUTTON_STYLUS_SECONDARY or
+                MotionEvent.BUTTON_SECONDARY
+            )) != 0
+        return motionButtonHeld || isHardwareKeyBarrelHeld
+    }
+
+    private fun isStylusButtonKeyCode(keyCode: Int): Boolean {
+        // API 34+ KEYCODE_STYLUS_BUTTON_PRIMARY(311)..TAIL(314)
+        return keyCode in 311..314
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (isStylusButtonKeyCode(event.keyCode)) {
+            val held = event.action == KeyEvent.ACTION_DOWN
+            if (isHardwareKeyBarrelHeld != held) {
+                isHardwareKeyBarrelHeld = held
+                updateBarrelEraserUiState(held)
+                if (!held && showEraserCursor && !isErasing) {
+                    showEraserCursor = false
+                    baseLayersView.invalidate()
+                }
+            }
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        if (event.pointerCount > 0) {
+            val tt = event.getToolType(0)
+            if (tt == MotionEvent.TOOL_TYPE_STYLUS || tt == MotionEvent.TOOL_TYPE_ERASER) {
+                val barrelPressed = tt == MotionEvent.TOOL_TYPE_ERASER || isStylusBarrelButtonPressed(event)
+                updateBarrelEraserUiState(barrelPressed)
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_HOVER_ENTER,
+                    MotionEvent.ACTION_HOVER_MOVE,
+                    MotionEvent.ACTION_BUTTON_PRESS,
+                    MotionEvent.ACTION_BUTTON_RELEASE -> {
+                        if (barrelPressed || toolConfig.tool == InkTool.ERASER) {
+                            showEraserCursor = true
+                            eraserCursorX = event.x
+                            eraserCursorY = event.y
+                        } else {
+                            showEraserCursor = false
+                        }
+                        baseLayersView.invalidate()
+                    }
+                    MotionEvent.ACTION_HOVER_EXIT -> {
+                        showEraserCursor = false
+                        updateBarrelEraserUiState(false)
+                        baseLayersView.invalidate()
+                    }
+                }
+            }
+        }
+        return super.dispatchGenericMotionEvent(event)
+    }
+
+    private fun updateBarrelEraserUiState(active: Boolean) {
+        if (isBarrelEraserUiActive != active) {
+            isBarrelEraserUiActive = active
+            onBarrelEraserActiveChanged?.invoke(active)
+        }
+    }
+
+    // --- Core Hand vs Stylus Touch Routing ---
+
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         val actionIndex = event.actionIndex
         val toolType = if (actionIndex in 0 until event.pointerCount) {
@@ -430,7 +564,7 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
             return handleFingerEvent(event)
         }
 
-        // Ignore palm / unknown events completely to enforce strict palm rejection
+        // Strict palm rejection
         return true
     }
 
@@ -449,16 +583,39 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
         val pointerId = event.getPointerId(actionIndex)
         val pointerToolType = event.getToolType(actionIndex)
 
-        val effectiveTool = if (pointerToolType == MotionEvent.TOOL_TYPE_ERASER) {
-            InkTool.ERASER
-        } else {
-            toolConfig.tool
+        val barrelHeld = pointerToolType == MotionEvent.TOOL_TYPE_ERASER || isStylusBarrelButtonPressed(event)
+        updateBarrelEraserUiState(barrelHeld)
+
+        // Seamless mid-move switching when user presses or releases the stylus barrel button!
+        if (action == MotionEvent.ACTION_MOVE) {
+            if (barrelHeld && activeWetStrokeId != null) {
+                // User pressed barrel button mid-stroke -> finalize/cancel wet stroke & switch to instant eraser
+                activeWetStrokeId?.let { id ->
+                    inProgressStrokesView.cancelStroke(id, event)
+                    wetStrokeMetaById.remove(id)
+                }
+                activeWetStrokeId = null
+                val ptrIdx = event.findPointerIndex(activeStylusPointerId).coerceAtLeast(0)
+                beginInstantErase(event.getX(ptrIdx), event.getY(ptrIdx))
+                return true
+            }
+            if (!barrelHeld && isErasing && toolConfig.tool != InkTool.ERASER) {
+                // User released barrel button mid-drag -> finish erase batch immediately
+                finishInstantErase()
+                activeStylusPointerId = MotionEvent.INVALID_POINTER_ID
+                return true
+            }
         }
 
-        return when (effectiveTool) {
-            InkTool.PEN, InkTool.HIGHLIGHTER -> handleWetInkStylus(event, action, pointerId, effectiveTool)
-            InkTool.ERASER -> handleEraserStylus(event, action, actionIndex, pointerId)
-            InkTool.LASSO -> handleLassoStylus(event, action, actionIndex, pointerId)
+        val effectiveTool = if (barrelHeld) InkTool.ERASER else toolConfig.tool
+
+        return when {
+            isErasing -> handleEraserStylus(event, action, actionIndex, pointerId)
+            isLassoing -> handleLassoStylus(event, action, actionIndex, pointerId)
+            activeWetStrokeId != null -> handleWetInkStylus(event, action, pointerId, effectiveTool)
+            effectiveTool == InkTool.ERASER -> handleEraserStylus(event, action, actionIndex, pointerId)
+            effectiveTool == InkTool.LASSO -> handleLassoStylus(event, action, actionIndex, pointerId)
+            else -> handleWetInkStylus(event, action, pointerId, effectiveTool)
         }
     }
 
@@ -471,18 +628,22 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
         when (action) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 if (activeStylusPointerId != MotionEvent.INVALID_POINTER_ID) return true
-                val pageRect = transformState.computePageRect()
                 val idx = event.findPointerIndex(pointerId)
-                if (idx < 0 || !pageRect.contains(event.getX(idx), event.getY(idx))) return true
+                if (idx < 0) return true
+                val sx = event.getX(idx)
+                val sy = event.getY(idx)
+                val targetPage = layout.findPageAtScreenPoint(sx, sy) ?: return true
+                val pageRect = layout.pageRect(targetPage)
 
+                overScroller.forceFinished(true)
                 activeStylusPointerId = pointerId
-                activeWetTool = tool
-                activeWetColorArgb = if (tool == InkTool.HIGHLIGHTER) {
+
+                val colorArgb = if (tool == InkTool.HIGHLIGHTER) {
                     toolConfig.highlighterColorArgb
                 } else {
                     toolConfig.penColorArgb
                 }
-                activeWetNormalizedSize = if (tool == InkTool.HIGHLIGHTER) {
+                val normalizedSize = if (tool == InkTool.HIGHLIGHTER) {
                     toolConfig.highlighterSizeNormalized
                 } else {
                     toolConfig.penSizeNormalized
@@ -490,14 +651,23 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
 
                 val wetBrush = InkStrokeSerializer.createScreenWetBrush(
                     tool = tool,
-                    colorArgb = activeWetColorArgb,
-                    normalizedBrushSize = activeWetNormalizedSize,
+                    colorArgb = colorArgb,
+                    normalizedBrushSize = normalizedSize,
                     pageDisplayWidth = pageRect.width()
                 )
-                activeWetStrokeId = inProgressStrokesView.startStroke(
+                val strokeId = inProgressStrokesView.startStroke(
                     event = event,
                     pointerId = pointerId,
                     brush = wetBrush
+                )
+                activeWetStrokeId = strokeId
+                wetStrokeMetaById[strokeId] = ActiveWetStrokeMeta(
+                    pageIdx = targetPage,
+                    tool = tool,
+                    colorArgb = colorArgb,
+                    normalizedSize = normalizedSize,
+                    screenToNormalizedMatrix = layout.buildScreenToNormalizedMatrix(targetPage),
+                    pageAspectRatio = layout.pageAspectRatio(targetPage)
                 )
                 return true
             }
@@ -523,6 +693,7 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
                         (event.flags and MotionEvent.FLAG_CANCELED) != 0
                     if (isCanceled) {
                         inProgressStrokesView.cancelStroke(strokeId, event)
+                        wetStrokeMetaById.remove(strokeId)
                     } else {
                         inProgressStrokesView.finishStroke(event, pointerId, strokeId)
                     }
@@ -533,7 +704,10 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
             }
 
             MotionEvent.ACTION_CANCEL -> {
-                activeWetStrokeId?.let { inProgressStrokesView.cancelStroke(it, event) }
+                activeWetStrokeId?.let { id ->
+                    inProgressStrokesView.cancelStroke(id, event)
+                    wetStrokeMetaById.remove(id)
+                }
                 activeWetStrokeId = null
                 activeStylusPointerId = MotionEvent.INVALID_POINTER_ID
                 return true
@@ -542,74 +716,106 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
         return true
     }
 
+    private fun beginInstantErase(sx: Float, sy: Float) {
+        overScroller.forceFinished(true)
+        isErasing = true
+        showEraserCursor = true
+        eraserCursorX = sx
+        eraserCursorY = sy
+        lastEraserScreenX = sx
+        lastEraserScreenY = sy
+        pendingErasedStrokeIds.clear()
+        eraserTrailPath.reset()
+        eraserTrailPath.moveTo(sx, sy)
+        sweepEraseSegmentScreen(sx, sy, sx, sy)
+        baseLayersView.invalidate()
+    }
+
+    private fun finishInstantErase() {
+        if (isErasing && pendingErasedStrokeIds.isNotEmpty()) {
+            onStrokesErased?.invoke(pendingErasedStrokeIds.toList())
+        }
+        pendingErasedStrokeIds.clear()
+        isErasing = false
+        showEraserCursor = false
+        eraserTrailPath.reset()
+        baseLayersView.invalidate()
+    }
+
     private fun handleEraserStylus(
         event: MotionEvent,
         action: Int,
         actionIndex: Int,
         pointerId: Int
     ): Boolean {
-        val screenToInk = transformState.buildScreenToInkMatrix()
-        val eraserRadiusInk = InkCoordinateMapper.normalizedBrushSizeToInkSpace(toolConfig.eraserRadiusNormalized)
-
         when (action) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 if (activeStylusPointerId != MotionEvent.INVALID_POINTER_ID) return true
                 activeStylusPointerId = pointerId
-                isErasing = true
-                pendingErasedStrokeIds.clear()
-                val sx = event.getX(actionIndex)
-                val sy = event.getY(actionIndex)
-                eraserTrailPath.reset()
-                eraserTrailPath.moveTo(sx, sy)
-
-                val (inkX, inkY) = InkCoordinateMapper.mapPointWithMatrix(sx, sy, screenToInk)
-                lastEraserInkX = inkX
-                lastEraserInkY = inkY
-                sweepErase(inkX, inkY, inkX, inkY, eraserRadiusInk)
-                baseLayersView.invalidate()
+                beginInstantErase(event.getX(actionIndex), event.getY(actionIndex))
             }
 
             MotionEvent.ACTION_MOVE -> {
                 val ptrIdx = event.findPointerIndex(activeStylusPointerId)
                 if (!isErasing || ptrIdx < 0) return true
+
+                // Process all batched historical points for ultra-responsive instant erasing
+                for (h in 0 until event.historySize) {
+                    val hx = event.getHistoricalX(ptrIdx, h)
+                    val hy = event.getHistoricalY(ptrIdx, h)
+                    eraserTrailPath.lineTo(hx, hy)
+                    sweepEraseSegmentScreen(lastEraserScreenX, lastEraserScreenY, hx, hy)
+                    lastEraserScreenX = hx
+                    lastEraserScreenY = hy
+                }
+
                 val sx = event.getX(ptrIdx)
                 val sy = event.getY(ptrIdx)
                 eraserTrailPath.lineTo(sx, sy)
-
-                val (inkX, inkY) = InkCoordinateMapper.mapPointWithMatrix(sx, sy, screenToInk)
-                sweepErase(lastEraserInkX, lastEraserInkY, inkX, inkY, eraserRadiusInk)
-                lastEraserInkX = inkX
-                lastEraserInkY = inkY
+                eraserCursorX = sx
+                eraserCursorY = sy
+                sweepEraseSegmentScreen(lastEraserScreenX, lastEraserScreenY, sx, sy)
+                lastEraserScreenX = sx
+                lastEraserScreenY = sy
                 baseLayersView.invalidate()
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
-                if (isErasing && pendingErasedStrokeIds.isNotEmpty()) {
-                    onStrokesErased?.invoke(pendingErasedStrokeIds.toList())
-                }
-                pendingErasedStrokeIds.clear()
-                isErasing = false
-                eraserTrailPath.reset()
+                finishInstantErase()
                 activeStylusPointerId = MotionEvent.INVALID_POINTER_ID
-                baseLayersView.invalidate()
+                updateBarrelEraserUiState(false)
             }
         }
         return true
     }
 
-    private fun sweepErase(startX: Float, startY: Float, endX: Float, endY: Float, radiusInk: Float) {
-        val hits = InkHitTester.findHitStrokeIds(
-            strokes = dryStrokes,
-            startInkX = startX,
-            startInkY = startY,
-            endInkX = endX,
-            endInkY = endY,
-            eraserRadiusInk = radiusInk
-        )
-        if (hits.isNotEmpty()) {
-            val hitSet = hits.toSet()
-            pendingErasedStrokeIds.addAll(hitSet)
-            dryStrokes.removeAll { it.entity.strokeId in hitSet }
+    /**
+     * 即时几何碰撞擦除：将屏幕线段映射至各可见页的等比 Ink 空间，命中即刻从干墨层移除并重绘
+     */
+    private fun sweepEraseSegmentScreen(startSx: Float, startSy: Float, endSx: Float, endSy: Float) {
+        val eraserRadiusInk = InkCoordinateMapper.normalizedBrushSizeToInkSpace(toolConfig.eraserRadiusNormalized)
+        val visiblePages = layout.visiblePageRange(bufferPages = 0)
+        for (pageIdx in visiblePages) {
+            val pageStrokes = dryStrokesByPage[pageIdx]
+            if (pageStrokes.isNullOrEmpty()) continue
+
+            val screenToInk = layout.buildScreenToInkMatrix(pageIdx)
+            val (sInkX, sInkY) = InkCoordinateMapper.mapPointWithMatrix(startSx, startSy, screenToInk)
+            val (eInkX, eInkY) = InkCoordinateMapper.mapPointWithMatrix(endSx, endSy, screenToInk)
+
+            val hits = InkHitTester.findHitStrokeIds(
+                strokes = pageStrokes,
+                startInkX = sInkX,
+                startInkY = sInkY,
+                endInkX = eInkX,
+                endInkY = eInkY,
+                eraserRadiusInk = eraserRadiusInk
+            )
+            if (hits.isNotEmpty()) {
+                val hitSet = hits.toSet()
+                pendingErasedStrokeIds.addAll(hitSet)
+                pageStrokes.removeAll { it.entity.strokeId in hitSet }
+            }
         }
     }
 
@@ -622,12 +828,16 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
         when (action) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 if (activeStylusPointerId != MotionEvent.INVALID_POINTER_ID) return true
-                activeStylusPointerId = pointerId
-                isLassoing = true
-                lassoScreenPoints.clear()
-                lassoPath.reset()
                 val sx = event.getX(actionIndex)
                 val sy = event.getY(actionIndex)
+                val targetPage = layout.findPageAtScreenPoint(sx, sy) ?: return true
+
+                overScroller.forceFinished(true)
+                activeStylusPointerId = pointerId
+                isLassoing = true
+                lassoPageIdx = targetPage
+                lassoScreenPoints.clear()
+                lassoPath.reset()
                 lassoScreenPoints.add(sx to sy)
                 lassoPath.moveTo(sx, sy)
                 baseLayersView.invalidate()
@@ -645,7 +855,7 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 if (isLassoing) {
-                    val pageRect = transformState.computePageRect()
+                    val pageRect = layout.pageRect(lassoPageIdx)
                     val bbox = InkCoordinateMapper.screenPolygonToNormalizedBBox(
                         screenPoints = lassoScreenPoints,
                         pageLeft = pageRect.left,
@@ -654,7 +864,7 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
                         pageDisplayHeight = pageRect.height()
                     )
                     if (bbox != null) {
-                        onLassoCompleted?.invoke(bbox)
+                        onLassoCompleted?.invoke(lassoPageIdx, bbox)
                     }
                 }
                 isLassoing = false
@@ -676,13 +886,19 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
     }
 
     /**
-     * 承载 Layer 1 (PDF) + Layer 2 (语义高亮) + Layer 3 (Dry Ink + 橡皮擦/AI 套索反馈)
+     * 承载 Layer 1 (多页连续 PDF) + Layer 2 (语义高亮) + Layer 3 (精准锚定在 PDF 上的 Dry Ink + 即时橡皮/AI 套索反馈)
      */
     private inner class BaseLayersView(context: Context) : View(context) {
 
         private val paperShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            setShadowLayer(16f, 0f, 6f, Color.argb(48, 15, 23, 42))
+            setShadowLayer(12f, 0f, 4f, Color.argb(42, 15, 23, 42))
+        }
+
+        private val placeholderTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#94A3B8")
+            textSize = 36f
+            textAlign = Paint.Align.CENTER
         }
 
         private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -706,8 +922,19 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
-            strokeWidth = 22f
-            color = Color.argb(80, 239, 68, 68)
+            strokeWidth = 18f
+            color = Color.argb(72, 239, 68, 68)
+        }
+
+        private val eraserCursorFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.argb(110, 255, 255, 255)
+        }
+
+        private val eraserCursorStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 3f
+            color = Color.parseColor("#EF4444")
         }
 
         private val lassoStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -726,72 +953,96 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            val pageRect = transformState.computePageRect()
-            if (pageRect.width() <= 1f || pageRect.height() <= 1f) return
+            if (layout.pageCount <= 0 || layout.viewportWidthPx <= 0f) return
 
-            // Layer 1: PDF 底层画布
-            canvas.drawRect(pageRect, paperShadowPaint)
-            val bmp = pdfBitmap
-            if (bmp != null && !bmp.isRecycled) {
-                canvas.drawBitmap(bmp, null, pageRect, bitmapPaint)
-            }
-
-            // Clip subsequent page-anchored layers strictly to PDF page bounds
-            val clipSave = canvas.save()
-            canvas.clipRect(pageRect)
-
-            // Layer 2: 语义高亮层（双栏联动脉冲高亮框）
+            val visiblePages = layout.visiblePageRange(bufferPages = 0)
             val hl = activeHighlight
-            if (hl != null && hl.pageIdx == currentPageIdx && highlightPulseAlpha > 0.01f) {
-                val pageMatrix = transformState.buildPageTransformMatrix()
-                highlightRect.set(hl.bbox.x0, hl.bbox.y0, hl.bbox.x1, hl.bbox.y1)
-                pageMatrix.mapRect(highlightRect)
-                highlightRect.inset(-4f, -3f)
 
-                highlightFillPaint.alpha = (highlightPulseAlpha * 75).toInt().coerceIn(0, 255)
-                highlightBorderPaint.alpha = (highlightPulseAlpha * 235).toInt().coerceIn(0, 255)
-                canvas.drawRoundRect(highlightRect, 8f, 8f, highlightFillPaint)
-                canvas.drawRoundRect(highlightRect, 8f, 8f, highlightBorderPaint)
-            }
+            for (pageIdx in visiblePages) {
+                val pageRect = layout.pageRect(pageIdx)
+                if (pageRect.width() <= 1f || pageRect.height() <= 1f) continue
 
-            // Layer 3: 干墨层（Dry Ink，使用 Jetpack Ink CanvasStrokeRenderer + 统一矩阵）
-            if (dryStrokes.isNotEmpty()) {
-                val inkToScreen = transformState.buildInkToScreenMatrix()
-
-                // 3a. 荧光笔使用 BlendMode.MULTIPLY 独立图层混合，不遮挡底层 PDF 黑色文字
-                val highlighters = dryStrokes.filter { it.isHighlighter }
-                if (highlighters.isNotEmpty()) {
-                    val layerSave = canvas.saveLayer(pageRect, multiplyLayerPaint)
-                    for (item in highlighters) {
-                        canvasStrokeRenderer.draw(
-                            canvas = canvas,
-                            stroke = item.stroke,
-                            strokeToScreenTransform = inkToScreen
-                        )
-                    }
-                    canvas.restoreToCount(layerSave)
+                // Layer 1: PDF 页面画布
+                canvas.drawRect(pageRect, paperShadowPaint)
+                val bmp = pageBitmaps[pageIdx]
+                if (bmp != null && !bmp.isRecycled) {
+                    canvas.drawBitmap(bmp, null, pageRect, bitmapPaint)
+                } else {
+                    canvas.drawText(
+                        "正在渲染第 ${pageIdx + 1} 页…",
+                        pageRect.centerX(),
+                        pageRect.centerY(),
+                        placeholderTextPaint
+                    )
                 }
 
-                // 3b. 钢笔压感笔迹直接绘制
-                for (item in dryStrokes) {
-                    if (!item.isHighlighter) {
-                        canvasStrokeRenderer.draw(
-                            canvas = canvas,
-                            stroke = item.stroke,
-                            strokeToScreenTransform = inkToScreen
-                        )
-                    }
+                // 严格裁剪在当前 PDF 页内绘制 Layer 2 与 Layer 3
+                val clipSave = canvas.save()
+                canvas.clipRect(pageRect)
+
+                // Layer 2: 语义高亮层（双栏联动脉冲框）
+                if (hl != null && hl.pageIdx == pageIdx && highlightPulseAlpha > 0.01f) {
+                    val pageMatrix = layout.buildPageTransformMatrix(pageIdx)
+                    highlightRect.set(hl.bbox.x0, hl.bbox.y0, hl.bbox.x1, hl.bbox.y1)
+                    pageMatrix.mapRect(highlightRect)
+                    highlightRect.inset(-4f, -3f)
+
+                    highlightFillPaint.alpha = (highlightPulseAlpha * 75).toInt().coerceIn(0, 255)
+                    highlightBorderPaint.alpha = (highlightPulseAlpha * 235).toInt().coerceIn(0, 255)
+                    canvas.drawRoundRect(highlightRect, 8f, 8f, highlightFillPaint)
+                    canvas.drawRoundRect(highlightRect, 8f, 8f, highlightBorderPaint)
                 }
+
+                // Layer 3: 干墨层（Dry Ink）—— 关键修复：先 canvas.concat(inkToScreen) 再 draw！
+                val pageStrokes = dryStrokesByPage[pageIdx]
+                if (!pageStrokes.isNullOrEmpty()) {
+                    val inkToScreen = layout.buildInkToScreenMatrix(pageIdx)
+
+                    // 3a. 荧光笔使用 BlendMode.MULTIPLY 叠加，不遮挡底层 PDF 黑色文字
+                    val highlighters = pageStrokes.filter { it.isHighlighter }
+                    if (highlighters.isNotEmpty()) {
+                        val layerSave = canvas.saveLayer(pageRect, multiplyLayerPaint)
+                        canvas.concat(inkToScreen)
+                        for (item in highlighters) {
+                            canvasStrokeRenderer.draw(
+                                canvas = canvas,
+                                stroke = item.stroke,
+                                strokeToScreenTransform = inkToScreen
+                            )
+                        }
+                        canvas.restoreToCount(layerSave)
+                    }
+
+                    // 3b. 钢笔笔迹直接锁定在当前 PDF 页坐标上
+                    val penSave = canvas.save()
+                    canvas.concat(inkToScreen)
+                    for (item in pageStrokes) {
+                        if (!item.isHighlighter) {
+                            canvasStrokeRenderer.draw(
+                                canvas = canvas,
+                                stroke = item.stroke,
+                                strokeToScreenTransform = inkToScreen
+                            )
+                        }
+                    }
+                    canvas.restoreToCount(penSave)
+                }
+
+                canvas.restoreToCount(clipSave)
             }
 
-            canvas.restoreToCount(clipSave)
-
-            // Eraser trail feedback
+            // Instant eraser trail + live eraser cursor circle
             if (isErasing) {
                 canvas.drawPath(eraserTrailPath, eraserTrailPaint)
             }
+            if (showEraserCursor) {
+                val cursorRadius = (toolConfig.eraserRadiusNormalized * layout.basePageWidth() * layout.zoomScale)
+                    .coerceIn(14f, 44f)
+                canvas.drawCircle(eraserCursorX, eraserCursorY, cursorRadius, eraserCursorFillPaint)
+                canvas.drawCircle(eraserCursorX, eraserCursorY, cursorRadius, eraserCursorStrokePaint)
+            }
 
-            // AI Lasso live polygon feedback
+            // AI Lasso live polygon
             if (isLassoing && lassoScreenPoints.size >= 2) {
                 canvas.drawPath(lassoPath, lassoFillPaint)
                 canvas.drawPath(lassoPath, lassoStrokePaint)

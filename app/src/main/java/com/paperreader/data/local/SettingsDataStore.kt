@@ -3,6 +3,7 @@ package com.paperreader.data.local
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -30,6 +31,7 @@ class SettingsDataStore @Inject constructor(
         val CHAT_BASE_URL = stringPreferencesKey("chat_base_url")
         val CHAT_API_KEY = stringPreferencesKey("chat_api_key")
         val CHAT_MODEL = stringPreferencesKey("chat_model")
+        val IS_PANE_SWAPPED = booleanPreferencesKey("is_pane_swapped")
     }
 
     val settingsFlow: Flow<SettingsConfig> = context.settingsDataStore.data.map { prefs ->
@@ -44,6 +46,16 @@ class SettingsDataStore @Inject constructor(
             chatApiKey = prefs[Keys.CHAT_API_KEY] ?: "",
             chatModel = prefs[Keys.CHAT_MODEL] ?: "gpt-4o"
         )
+    }
+
+    val isPaneSwappedFlow: Flow<Boolean> = context.settingsDataStore.data.map { prefs ->
+        prefs[Keys.IS_PANE_SWAPPED] ?: false
+    }
+
+    suspend fun setPaneSwapped(swapped: Boolean) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.IS_PANE_SWAPPED] = swapped
+        }
     }
 
     suspend fun getSettings(): SettingsConfig = settingsFlow.first()

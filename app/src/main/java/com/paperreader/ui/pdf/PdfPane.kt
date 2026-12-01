@@ -16,10 +16,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.CenterFocusWeak
+import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -28,6 +28,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -47,29 +48,31 @@ import kotlin.math.roundToInt
 fun PdfPane(
     document: DocumentEntity?,
     currentPageIdx: Int,
-    pageBitmap: Bitmap?,
-    pageSize: PdfPageSize,
-    isRenderingPage: Boolean,
-    pageStrokes: List<InkStrokeEntity>,
+    pageBitmaps: Map<Int, Bitmap>,
+    pageSizes: Map<Int, PdfPageSize>,
+    docStrokes: List<InkStrokeEntity>,
     toolConfig: InkToolConfig,
     highlightTarget: HighlightTarget?,
+    scrollTargetPage: Int,
+    scrollTargetNormY: Float,
+    scrollRequestToken: Long,
     onImportPdfClick: () -> Unit,
-    onPageChange: (Int) -> Unit,
-    onRequestHighResBitmap: (Int) -> Unit,
+    onJumpToPage: (Int) -> Unit,
+    onVisiblePagesChanged: (centerPage: Int, renderPages: List<Int>, targetWidthPx: Int) -> Unit,
     onStrokeCommitted: (InkStrokeEntity) -> Unit,
     onStrokesErased: (List<String>) -> Unit,
-    onNormalizedTap: (Float, Float) -> Unit,
-    onLassoCompleted: (NormalizedBBox) -> Unit,
+    onNormalizedTap: (pageIdx: Int, nx: Float, ny: Float) -> Unit,
+    onLassoCompleted: (pageIdx: Int, bbox: NormalizedBBox) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var zoomScale by remember { mutableFloatStateOf(1f) }
-    var surfaceRef by remember { mutableFloatStateOf(0f) }
+    var barrelEraserActive by remember { mutableStateOf(false) }
     val viewHolder = remember { arrayOfNulls<PdfAnnotationSurfaceView>(1) }
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color(0xFFECEFF4))
+            .background(Color(0xFFE6EAF0))
     ) {
         if (document == null) {
             Column(
@@ -84,14 +87,9 @@ fun PdfPane(
                     tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
                 )
                 Text(
-                    text = "导入学术论文 PDF 开始双栏精读与手写批注",
+                    text = "请先从论文库选择或导入一篇 PDF 论文",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Medium
-                )
-                Text(
-                    text = "支持触控笔原页书写/荧光笔/橡皮擦/AI套索，手掌防误触",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Button(onClick = onImportPdfClick) {
                     Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -112,32 +110,57 @@ fun PdfPane(
                     view.onStrokeCommitted = onStrokeCommitted
                     view.onStrokesErased = onStrokesErased
                     view.onNormalizedTap = onNormalizedTap
-                    view.onPageSwipeDelta = { delta ->
-                        val next = (currentPageIdx + delta).coerceIn(0, (document.pageCount - 1).coerceAtLeast(0))
-                        if (next != currentPageIdx) onPageChange(next)
-                    }
                     view.onLassoCompleted = onLassoCompleted
+                    view.onVisiblePagesChanged = onVisiblePagesChanged
                     view.onZoomScaleChanged = { scale -> zoomScale = scale }
-                    view.onRequestHighResBitmap = onRequestHighResBitmap
+                    view.onBarrelEraserActiveChanged = { active -> barrelEraserActive = active }
 
                     view.updateToolConfig(toolConfig)
-                    view.updatePageContent(
+                    view.updateDocumentState(
                         docHash = document.docHash,
-                        pageIdx = currentPageIdx,
-                        bitmap = pageBitmap,
-                        pageWidthPt = pageSize.widthPt,
-                        pageHeightPt = pageSize.heightPt
+                        pageCount = document.pageCount,
+                        pageSizes = pageSizes,
+                        bitmaps = pageBitmaps,
+                        initialPageIdx = currentPageIdx
                     )
-                    view.updatePersistedStrokes(pageStrokes)
+                    view.updatePersistedStrokes(docStrokes)
                     view.updateHighlightTarget(highlightTarget)
+                    view.scrollToPageIfRequested(scrollTargetPage, scrollTargetNormY, scrollRequestToken)
                 }
             )
 
-            if (isRenderingPage && pageBitmap == null) {
-                CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+            // Stylus barrel button active indicator pill
+            if (barrelEraserActive) {
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 12.dp),
+                    shape = RoundedCornerShape(20.dp),
+                    color = Color(0xFFDC2626).copy(alpha = 0.92f),
+                    shadowElevation = 4.dp
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.CleaningServices,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = "侧键橡皮擦已激活（松开恢复当前笔）",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
             }
 
-            // Bottom floating page navigator & zoom pill
+            // Bottom compact page indicator + quick jump + zoom pill
             Surface(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -145,7 +168,7 @@ fun PdfPane(
                 shape = RoundedCornerShape(24.dp),
                 tonalElevation = 6.dp,
                 shadowElevation = 4.dp,
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
@@ -153,10 +176,10 @@ fun PdfPane(
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     IconButton(
-                        onClick = { onPageChange((currentPageIdx - 1).coerceAtLeast(0)) },
+                        onClick = { onJumpToPage((currentPageIdx - 1).coerceAtLeast(0)) },
                         enabled = currentPageIdx > 0
                     ) {
-                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = "上一页")
+                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = "跳至上一页")
                     }
                     Text(
                         text = "${currentPageIdx + 1} / ${document.pageCount}",
@@ -164,22 +187,19 @@ fun PdfPane(
                         fontWeight = FontWeight.SemiBold
                     )
                     IconButton(
-                        onClick = { onPageChange((currentPageIdx + 1).coerceAtMost(document.pageCount - 1)) },
+                        onClick = { onJumpToPage((currentPageIdx + 1).coerceAtMost(document.pageCount - 1)) },
                         enabled = currentPageIdx < document.pageCount - 1
                     ) {
-                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "下一页")
+                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "跳至下一页")
                     }
-                    Spacer(Modifier.width(6.dp))
+                    Spacer(Modifier.width(4.dp))
                     Text(
                         text = "${(zoomScale * 100).roundToInt()}%",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     if (zoomScale > 1.05f) {
-                        IconButton(onClick = {
-                            viewHolder[0]?.resetZoom()
-                            surfaceRef += 1f
-                        }) {
+                        IconButton(onClick = { viewHolder[0]?.resetZoom() }) {
                             Icon(
                                 Icons.Default.CenterFocusWeak,
                                 contentDescription = "重置缩放",
