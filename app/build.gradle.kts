@@ -9,7 +9,7 @@ plugins {
 
 android {
     namespace = "com.paperreader"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.paperreader"
