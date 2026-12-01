@@ -14,7 +14,7 @@ kotlinxCoroutines = "1.9.0"
 datastore = "1.1.1"
 androidxInk = "1.0.0"
 inputMotionPrediction = "1.0.0"
-pdfiumAndroid = "1.9.2"
+pdfiumAndroid = "2.0.3"
 webkit = "1.12.1"
 hiltNavigationCompose = "1.2.0"
 junit = "4.13.2"
@@ -52,8 +52,8 @@ androidx-ink-rendering = { group = "androidx.ink", name = "ink-rendering", versi
 androidx-ink-strokes = { group = "androidx.ink", name = "ink-strokes", version.ref = "androidxInk" }
 androidx-input-motionprediction = { group = "androidx.input", name = "input-motionprediction", version.ref = "inputMotionPrediction" }
 
-# PDF Rendering (PdfiumAndroid)
-pdfium-android = { group = "com.github.mhiew", name = "pdfium-android", version.ref = "pdfiumAndroid" }
+# PDF Rendering (PdfiumAndroidKt - 16KB page size aligned for Android 15/16)
+pdfium-android = { group = "io.legere", name = "pdfiumandroid", version.ref = "pdfiumAndroid" }
 
 # WebView AssetLoader
 androidx-webkit = { group = "androidx.webkit", name = "webkit", version.ref = "webkit" }

@@ -23,54 +23,84 @@ abstract class PaperReaderDatabase : RoomDatabase() {
     companion object {
         const val DB_NAME = "paper_reader.db"
 
-        val FTS5_CALLBACK = object : Callback() {
+        val FTS_CALLBACK = object : Callback() {
             override fun onCreate(db: SupportSQLiteDatabase) {
                 super.onCreate(db)
-                ensureFts5(db)
+                ensureFtsIndex(db)
             }
 
             override fun onOpen(db: SupportSQLiteDatabase) {
                 super.onOpen(db)
-                ensureFts5(db)
+                ensureFtsIndex(db)
             }
 
-            private fun ensureFts5(db: SupportSQLiteDatabase) {
-                db.execSQL(
-                    """
-                    CREATE VIRTUAL TABLE IF NOT EXISTS paper_blocks_fts USING fts5(
-                        blockId UNINDEXED,
-                        docHash UNINDEXED,
-                        pageIdx UNINDEXED,
-                        rawContent,
-                        translatedContent,
-                        tokenize='unicode61'
+            /**
+             * 优先使用 FTS5；若设备系统 SQLite 未编译 FTS5 模块（大多数 Android/OriginOS 系统），
+             * 自动无缝降级至 FTS4 (unicode61)，彻底避免启动时 SQLiteException: no such module: fts5 闪退。
+             */
+            private fun ensureFtsIndex(db: SupportSQLiteDatabase) {
+                val createdFts5 = runCatching {
+                    db.execSQL(
+                        """
+                        CREATE VIRTUAL TABLE IF NOT EXISTS paper_blocks_fts USING fts5(
+                            blockId UNINDEXED,
+                            docHash UNINDEXED,
+                            pageIdx UNINDEXED,
+                            rawContent,
+                            translatedContent,
+                            tokenize='unicode61'
+                        )
+                        """.trimIndent()
                     )
-                    """.trimIndent()
-                )
-                db.execSQL(
-                    """
-                    CREATE TRIGGER IF NOT EXISTS paper_blocks_ai AFTER INSERT ON paper_blocks BEGIN
-                        INSERT INTO paper_blocks_fts(blockId, docHash, pageIdx, rawContent, translatedContent)
-                        VALUES (new.blockId, new.docHash, new.pageIdx, new.rawContent, COALESCE(new.translatedContent, ''));
-                    END
-                    """.trimIndent()
-                )
-                db.execSQL(
-                    """
-                    CREATE TRIGGER IF NOT EXISTS paper_blocks_ad AFTER DELETE ON paper_blocks BEGIN
-                        DELETE FROM paper_blocks_fts WHERE blockId = old.blockId;
-                    END
-                    """.trimIndent()
-                )
-                db.execSQL(
-                    """
-                    CREATE TRIGGER IF NOT EXISTS paper_blocks_au AFTER UPDATE ON paper_blocks BEGIN
-                        DELETE FROM paper_blocks_fts WHERE blockId = old.blockId;
-                        INSERT INTO paper_blocks_fts(blockId, docHash, pageIdx, rawContent, translatedContent)
-                        VALUES (new.blockId, new.docHash, new.pageIdx, new.rawContent, COALESCE(new.translatedContent, ''));
-                    END
-                    """.trimIndent()
-                )
+                }.isSuccess
+
+                val ftsAvailable = if (createdFts5) {
+                    true
+                } else {
+                    runCatching {
+                        db.execSQL(
+                            """
+                            CREATE VIRTUAL TABLE IF NOT EXISTS paper_blocks_fts USING fts4(
+                                blockId,
+                                docHash,
+                                pageIdx,
+                                rawContent,
+                                translatedContent,
+                                tokenize=unicode61
+                            )
+                            """.trimIndent()
+                        )
+                    }.isSuccess
+                }
+
+                if (!ftsAvailable) return
+
+                runCatching {
+                    db.execSQL(
+                        """
+                        CREATE TRIGGER IF NOT EXISTS paper_blocks_ai AFTER INSERT ON paper_blocks BEGIN
+                            INSERT INTO paper_blocks_fts(blockId, docHash, pageIdx, rawContent, translatedContent)
+                            VALUES (new.blockId, new.docHash, new.pageIdx, new.rawContent, COALESCE(new.translatedContent, ''));
+                        END
+                        """.trimIndent()
+                    )
+                    db.execSQL(
+                        """
+                        CREATE TRIGGER IF NOT EXISTS paper_blocks_ad AFTER DELETE ON paper_blocks BEGIN
+                            DELETE FROM paper_blocks_fts WHERE blockId = old.blockId;
+                        END
+                        """.trimIndent()
+                    )
+                    db.execSQL(
+                        """
+                        CREATE TRIGGER IF NOT EXISTS paper_blocks_au AFTER UPDATE ON paper_blocks BEGIN
+                            DELETE FROM paper_blocks_fts WHERE blockId = old.blockId;
+                            INSERT INTO paper_blocks_fts(blockId, docHash, pageIdx, rawContent, translatedContent)
+                            VALUES (new.blockId, new.docHash, new.pageIdx, new.rawContent, COALESCE(new.translatedContent, ''));
+                        END
+                        """.trimIndent()
+                    )
+                }
             }
         }
     }

@@ -100,7 +100,9 @@ suspend fun PaperBlockDao.searchFullText(
     if (cleanedTokens.isEmpty()) return emptyList()
 
     val ftsExpression = cleanedTokens.joinToString(" OR ") { "\"$it\"" }
-    val ftsResults = runCatching {
+
+    // 1. Try FTS5 query (with bm25 ranking)
+    val fts5Results = runCatching {
         val sql = SimpleSQLiteQuery(
             """
             SELECT pb.* FROM paper_blocks pb
@@ -113,8 +115,25 @@ suspend fun PaperBlockDao.searchFullText(
         )
         rawSearchBlocks(sql)
     }.getOrDefault(emptyList())
+    if (fts5Results.isNotEmpty()) return fts5Results
 
-    if (ftsResults.isNotEmpty()) return ftsResults
+    // 2. Fallback to FTS4 query (without bm25)
+    val fts4Results = runCatching {
+        val sql = SimpleSQLiteQuery(
+            """
+            SELECT pb.* FROM paper_blocks pb
+            INNER JOIN paper_blocks_fts fts ON pb.blockId = fts.blockId
+            WHERE pb.docHash = ? AND paper_blocks_fts MATCH ?
+            ORDER BY pb.pageIdx ASC, pb.orderIdx ASC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(docHash, ftsExpression, limit)
+        )
+        rawSearchBlocks(sql)
+    }.getOrDefault(emptyList())
+    if (fts4Results.isNotEmpty()) return fts4Results
+
+    // 3. Fallback to LIKE substring search (great for CJK terms)
     return fallbackLikeSearch(docHash, cleanedTokens.first(), limit)
 }
 

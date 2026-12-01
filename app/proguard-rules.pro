@@ -1,7 +1,7 @@
 # ProGuard / R8 rules for PaperReader
 -keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod
 -keep class com.paperreader.data.remote.** { *; }
--keep class com.shockwave.pdfium.** { *; }
+-keep class io.legere.pdfiumandroid.** { *; }
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
 }

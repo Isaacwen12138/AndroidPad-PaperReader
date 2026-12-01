@@ -7,7 +7,6 @@ import com.paperreader.data.local.DocumentDao
 import com.paperreader.data.local.InkStrokeDao
 import com.paperreader.data.local.PaperBlockDao
 import com.paperreader.data.local.PaperReaderDatabase
-import com.shockwave.pdfium.PdfiumCore
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -30,7 +29,7 @@ object AppModule {
             PaperReaderDatabase::class.java,
             PaperReaderDatabase.DB_NAME
         )
-            .addCallback(PaperReaderDatabase.FTS5_CALLBACK)
+            .addCallback(PaperReaderDatabase.FTS_CALLBACK)
             .fallbackToDestructiveMigration()
             .build()
     }
@@ -65,11 +64,5 @@ object AppModule {
             .writeTimeout(120, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
-    }
-
-    @Provides
-    @Singleton
-    fun providePdfiumCore(@ApplicationContext context: Context): PdfiumCore {
-        return PdfiumCore(context)
     }
 }
