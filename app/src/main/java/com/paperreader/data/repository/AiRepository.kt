@@ -226,7 +226,7 @@ class AiRepository @Inject constructor(
             appendLine("你是一位顶会（NeurIPS / CVPR / Nature / Science）级别的学术论文英译中专家。")
             appendLine("翻译要求：")
             appendLine("1. 忠实准确、学术措辞地道流畅，直接输出中文译文，不要输出多余寒暄或解释。")
-            appendLine("2. 严格保留所有 LaTeX 数学公式（`$...$`、`$$...$$`）、引用编号（如 `[12]`）、Markdown 标题标记（`#`）以及 HTML 表格标签结构（`<table><tr><td>`），只翻译自然语言文字。")
+            appendLine("2. 严格保留所有 LaTeX 数学公式（`\$...\$`、`\$\$...\$\$`）、引用编号（如 `[12]`）、Markdown 标题标记（`#`）以及 HTML 表格标签结构（`<table><tr><td>`），只翻译自然语言文字。")
             appendLine("3. 专有名词首次出现可保留英文或严格遵循术语表。")
             if (glossaryJson.isNotBlank()) {
                 appendLine("4. 本文术语表：$glossaryJson")
