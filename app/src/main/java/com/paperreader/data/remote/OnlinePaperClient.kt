@@ -1,6 +1,7 @@
 package com.paperreader.data.remote
 
 import com.paperreader.domain.model.OnlinePaperItem
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
@@ -40,13 +41,15 @@ class OnlinePaperClient @Inject constructor(
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return@withContext emptyList()
 
-        val arxivDeferred = if (source == OnlineSearchSource.ALL || source == OnlineSearchSource.ARXIV) {
-            async { runCatching { searchArxiv(trimmed, 12) }.getOrDefault(emptyList()) }
-        } else null
+        val arxivDeferred: Deferred<List<OnlinePaperItem>>? =
+            if (source == OnlineSearchSource.ALL || source == OnlineSearchSource.ARXIV) {
+                async { runCatching { searchArxiv(trimmed, 12) }.getOrDefault(emptyList()) }
+            } else null
 
-        val s2Deferred = if (source == OnlineSearchSource.ALL || source == OnlineSearchSource.SCHOLAR) {
-            async { runCatching { searchSemanticScholar(trimmed, 10) }.getOrDefault(emptyList()) }
-        } else null
+        val s2Deferred: Deferred<List<OnlinePaperItem>>? =
+            if (source == OnlineSearchSource.ALL || source == OnlineSearchSource.SCHOLAR) {
+                async { runCatching { searchSemanticScholar(trimmed, 10) }.getOrDefault(emptyList()) }
+            } else null
 
         val arxivList = arxivDeferred?.await().orEmpty()
         var scholarList = s2Deferred?.await().orEmpty()
