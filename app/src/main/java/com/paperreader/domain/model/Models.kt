@@ -119,6 +119,16 @@ data class HighlightTarget(
     val triggerTimestamp: Long = System.currentTimeMillis()
 )
 
+@Serializable
+data class ApiEndpointProfile(
+    val id: String,
+    val name: String,
+    val baseUrl: String,
+    val apiKey: String,
+    val translateModel: String = "gpt-4o-mini",
+    val chatModel: String = "gpt-4o"
+)
+
 data class SettingsConfig(
     val mineruBaseUrl: String = DEFAULT_MINERU_BASE_URL,
     val mineruToken: String = "",
@@ -128,17 +138,37 @@ data class SettingsConfig(
     val translateModel: String = "gpt-4o-mini",
     val chatBaseUrl: String = DEFAULT_OPENAI_BASE_URL,
     val chatApiKey: String = "",
-    val chatModel: String = "gpt-4o"
+    val chatModel: String = "gpt-4o",
+    val profiles: List<ApiEndpointProfile> = emptyList(),
+    val activeProfileId: String? = null
 ) {
     val isMinerUConfigured: Boolean get() = mineruBaseUrl.isNotBlank() && mineruToken.isNotBlank()
     val isTranslateConfigured: Boolean get() = translateBaseUrl.isNotBlank() && translateApiKey.isNotBlank() && translateModel.isNotBlank()
     val isChatConfigured: Boolean get() = chatBaseUrl.isNotBlank() && chatApiKey.isNotBlank() && chatModel.isNotBlank()
+
+    val activeProfile: ApiEndpointProfile?
+        get() = profiles.firstOrNull { it.id == activeProfileId } ?: profiles.firstOrNull()
 
     companion object {
         const val DEFAULT_MINERU_BASE_URL = "https://mineru.net"
         const val DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
     }
 }
+
+data class OnlinePaperItem(
+    val id: String,
+    val source: String,           // "arXiv" | "Semantic Scholar" | "CrossRef"
+    val title: String,
+    val authors: String,
+    val year: String,
+    val venue: String,
+    val doi: String,
+    val arxivId: String,
+    val abstractText: String,
+    val pdfUrl: String?,
+    val webUrl: String,
+    val citationCount: Int? = null
+)
 
 enum class RightPaneTab(val label: String) {
     TRANSLATION("双语译文"),

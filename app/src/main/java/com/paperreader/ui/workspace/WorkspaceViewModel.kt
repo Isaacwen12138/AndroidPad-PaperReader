@@ -12,6 +12,8 @@ import com.paperreader.data.local.InkStrokeEntity
 import com.paperreader.data.local.PaperBlockEntity
 import com.paperreader.data.local.ParseStatus
 import com.paperreader.data.local.SettingsDataStore
+import com.paperreader.data.remote.OnlineSearchSource
+import com.paperreader.data.remote.OpenAiClient
 import com.paperreader.data.repository.AiRepository
 import com.paperreader.data.repository.DocumentRepository
 import com.paperreader.data.repository.InkRepository
@@ -20,6 +22,7 @@ import com.paperreader.domain.model.InkTool
 import com.paperreader.domain.model.InkToolConfig
 import com.paperreader.domain.model.LassoAttachment
 import com.paperreader.domain.model.NormalizedBBox
+import com.paperreader.domain.model.OnlinePaperItem
 import com.paperreader.domain.model.RightPaneTab
 import com.paperreader.domain.model.SettingsConfig
 import com.paperreader.ui.pdf.PdfPageRenderer
@@ -107,6 +110,15 @@ data class WorkspaceUiState(
     val isSendingChat: Boolean = false,
     val lassoAttachment: LassoAttachment? = null,
 
+    // Online Search & Metadata Auto-Enrich
+    val showOnlineSearchDialog: Boolean = false,
+    val onlineSearchQuery: String = "",
+    val onlineSearchSource: OnlineSearchSource = OnlineSearchSource.ALL,
+    val onlineSearchResults: List<OnlinePaperItem> = emptyList(),
+    val isSearchingOnline: Boolean = false,
+    val downloadingPaperId: String? = null,
+    val enrichingMetadataDocHash: String? = null,
+
     // Settings
     val settings: SettingsConfig = SettingsConfig(),
     val showSettingsDialog: Boolean = false
@@ -118,6 +130,7 @@ class WorkspaceViewModel @Inject constructor(
     private val documentRepository: DocumentRepository,
     private val inkRepository: InkRepository,
     private val aiRepository: AiRepository,
+    private val openAiClient: OpenAiClient,
     private val pdfPageRenderer: PdfPageRenderer,
     private val settingsDataStore: SettingsDataStore
 ) : ViewModel() {
@@ -831,6 +844,99 @@ class WorkspaceViewModel @Inject constructor(
         viewModelScope.launch {
             settingsDataStore.updateSettings(config)
             _snackbarEvents.tryEmit("配置已保存")
+        }
+    }
+
+    fun switchEndpointProfile(profileId: String) {
+        viewModelScope.launch {
+            settingsDataStore.switchActiveProfile(profileId)
+            val targetName = _uiState.value.settings.profiles.firstOrNull { it.id == profileId }?.name.orEmpty()
+            if (targetName.isNotBlank()) {
+                _snackbarEvents.tryEmit("已切换 Endpoint 至「$targetName」")
+            }
+        }
+    }
+
+    suspend fun fetchModelsForEndpoint(baseUrl: String, apiKey: String): Result<List<String>> {
+        return openAiClient.fetchModels(baseUrl, apiKey)
+    }
+
+    // --- Online Paper Search (arXiv / Semantic Scholar / CrossRef) & Auto Metadata ---
+
+    fun setShowOnlineSearch(show: Boolean) {
+        _uiState.update { it.copy(showOnlineSearchDialog = show) }
+    }
+
+    fun updateOnlineSearchQuery(query: String) {
+        _uiState.update { it.copy(onlineSearchQuery = query) }
+    }
+
+    fun updateOnlineSearchSource(source: OnlineSearchSource) {
+        _uiState.update { it.copy(onlineSearchSource = source) }
+        if (_uiState.value.onlineSearchQuery.isNotBlank()) {
+            searchOnlinePapers()
+        }
+    }
+
+    fun searchOnlinePapers() {
+        val q = _uiState.value.onlineSearchQuery.trim()
+        if (q.isEmpty()) return
+        val src = _uiState.value.onlineSearchSource
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSearchingOnline = true) }
+            runCatching {
+                documentRepository.searchOnlinePapers(q, src)
+            }.onSuccess { list ->
+                _uiState.update { it.copy(onlineSearchResults = list, isSearchingOnline = false) }
+                if (list.isEmpty()) {
+                    _snackbarEvents.tryEmit("未找到匹配论文，可换英文关键词或点击在 Google Scholar 打开")
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(isSearchingOnline = false) }
+                _snackbarEvents.tryEmit("在线搜索失败: ${err.message}")
+            }
+        }
+    }
+
+    fun downloadOnlinePaper(item: OnlinePaperItem, openImmediately: Boolean) {
+        val targetColId = (_uiState.value.libraryFilter as? LibraryFilter.ByCollection)?.collectionId
+        viewModelScope.launch {
+            _uiState.update { it.copy(downloadingPaperId = item.id) }
+            runCatching {
+                documentRepository.downloadAndImportOnlinePaper(item, targetCollectionId = targetColId)
+            }.onSuccess { doc ->
+                _uiState.update {
+                    it.copy(
+                        downloadingPaperId = null,
+                        inspectedDocHash = doc.docHash,
+                        showOnlineSearchDialog = !openImmediately && it.showOnlineSearchDialog
+                    )
+                }
+                if (openImmediately) {
+                    openDocument(doc)
+                } else {
+                    _snackbarEvents.tryEmit("已下载《${doc.title}》并加入论文库")
+                }
+                if (doc.parseStatus != ParseStatus.DONE && _uiState.value.settings.isMinerUConfigured) {
+                    triggerMinerUParseForDoc(doc.docHash, force = false)
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(downloadingPaperId = null) }
+                _snackbarEvents.tryEmit("下载失败: ${err.message}")
+            }
+        }
+    }
+
+    fun autoEnrichMetadata(docHash: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(enrichingMetadataDocHash = docHash) }
+            val result = documentRepository.autoEnrichMetadata(docHash)
+            _uiState.update { it.copy(enrichingMetadataDocHash = null) }
+            result.onSuccess { updated ->
+                _snackbarEvents.tryEmit("已自动补全《${updated.title}》元信息")
+            }.onFailure { err ->
+                _snackbarEvents.tryEmit(err.message ?: "联网获取元信息失败")
+            }
         }
     }
 }

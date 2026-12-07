@@ -1,27 +1,31 @@
 package com.paperreader.ui.chat
 
+import android.annotation.SuppressLint
 import android.graphics.BitmapFactory
+import android.os.Handler
+import android.os.Looper
+import android.webkit.JavascriptInterface
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -29,7 +33,6 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteSweep
-import androidx.compose.material.icons.filled.FindInPage
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -50,15 +53,37 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.webkit.WebViewAssetLoader
 import com.paperreader.data.local.ChatMessageEntity
 import com.paperreader.domain.model.LassoAttachment
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 
+@Serializable
+private data class JsPageCitation(
+    val page1Based: Int,
+    val blockId: String
+)
+
+@Serializable
+private data class JsChatMessage(
+    val messageId: String,
+    val role: String,
+    val content: String,
+    val imageUrl: String?,
+    val citedBlockIds: List<String>,
+    val pageCitations: List<JsPageCitation>
+)
+
+@SuppressLint("SetJavaScriptEnabled")
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChatPanel(
@@ -73,15 +98,47 @@ fun ChatPanel(
     modifier: Modifier = Modifier
 ) {
     var inputText by remember { mutableStateOf("") }
-    val listState = rememberLazyListState()
-
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
-        }
+    var webViewReady by remember { mutableStateOf(false) }
+    val webViewHolder = remember { arrayOfNulls<WebView>(1) }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val json = remember { Json { encodeDefaults = true } }
+    val context = LocalContext.current
+    val papersRootPath = remember(context) {
+        File(context.filesDir, "papers").absolutePath.replace('\\', '/').trimEnd('/') + "/"
     }
 
-    Column(modifier = modifier.fillMaxSize()) {
+    LaunchedEffect(webViewReady, messages) {
+        if (!webViewReady) return@LaunchedEffect
+        val wv = webViewHolder[0] ?: return@LaunchedEffect
+        val jsPayload = messages.map { msg ->
+            val citedIds = parseCitedIds(msg.citedBlockIdsJson)
+            val citations = extractPageCitations(msg.content, citedIds).map { (p1, bid) ->
+                JsPageCitation(page1Based = p1, blockId = bid.orEmpty())
+            }
+            val imgUrl = msg.imageAttachmentPath?.replace('\\', '/')?.let { path ->
+                if (path.startsWith(papersRootPath)) {
+                    "https://appassets.androidplatform.net/papers/" + path.removePrefix(papersRootPath)
+                } else null
+            }
+            JsChatMessage(
+                messageId = msg.messageId,
+                role = msg.role,
+                content = msg.content,
+                imageUrl = imgUrl,
+                citedBlockIds = citedIds,
+                pageCitations = citations
+            )
+        }
+        val jsonStr = json.encodeToString(jsPayload)
+        wv.evaluateJavascript("window.renderChatMessages($jsonStr);", null)
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .navigationBarsPadding()
+            .imePadding()
+    ) {
         // Header bar
         Row(
             modifier = Modifier
@@ -99,7 +156,7 @@ fun ChatPanel(
                 )
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    text = "论文深度问答（支持本地工具检索 + 溯源跳转）",
+                    text = "论文深度问答（Markdown + 公式渲染 + 溯源跳转）",
                     style = MaterialTheme.typography.labelLarge
                 )
             }
@@ -109,57 +166,97 @@ fun ChatPanel(
         }
         HorizontalDivider()
 
-        // Messages list
-        LazyColumn(
+        // Messages area: Empty suggestions or Markdown+KaTeX WebView
+        Box(
             modifier = Modifier
                 .weight(1f)
-                .fillMaxWidth(),
-            state = listState,
-            contentPadding = PaddingValues(12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .fillMaxWidth()
         ) {
-            if (messages.isEmpty()) {
-                item {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = "直接提问论文细节，或使用顶部「AI 套索」圈选公式/图表提问",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    val papersDir = File(ctx.filesDir, "papers").apply { mkdirs() }
+                    val assetLoader = WebViewAssetLoader.Builder()
+                        .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(ctx))
+                        .addPathHandler("/papers/", WebViewAssetLoader.InternalStoragePathHandler(ctx, papersDir))
+                        .build()
+
+                    WebView(ctx).apply {
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.allowFileAccess = false
+                        settings.cacheMode = WebSettings.LOAD_DEFAULT
+                        settings.builtInZoomControls = false
+
+                        addJavascriptInterface(
+                            object {
+                                @JavascriptInterface
+                                fun onCitationClicked(page1Based: Int, blockId: String) {
+                                    mainHandler.post {
+                                        onCitationPageClick(
+                                            (page1Based - 1).coerceAtLeast(0),
+                                            blockId.takeIf { it.isNotBlank() }
+                                        )
+                                    }
+                                }
+                            },
+                            "AndroidChatBridge"
                         )
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            listOf(
-                                "总结这篇论文的核心创新与贡献",
-                                "论文的方法架构和关键公式是什么？",
-                                "主要实验结论与消融实验结果如何？"
-                            ).forEach { prompt ->
-                                AssistChip(
-                                    onClick = { onSendQuestion(prompt) },
-                                    label = { Text(prompt) }
-                                )
+
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldInterceptRequest(
+                                view: WebView,
+                                request: WebResourceRequest
+                            ): WebResourceResponse? = assetLoader.shouldInterceptRequest(request.url)
+
+                            override fun onPageFinished(view: WebView?, url: String?) {
+                                super.onPageFinished(view, url)
+                                webViewReady = true
                             }
+                        }
+
+                        loadUrl("https://appassets.androidplatform.net/assets/viewer/chat.html")
+                        webViewHolder[0] = this
+                    }
+                },
+                update = { wv ->
+                    webViewHolder[0] = wv
+                }
+            )
+
+            if (messages.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "直接提问论文细节，或使用顶部「AI 套索」圈选公式/图表提问",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(
+                            "总结这篇论文的核心创新与贡献",
+                            "推导并解释论文的关键数学公式",
+                            "主要实验结论与消融实验结果如何？"
+                        ).forEach { prompt ->
+                            AssistChip(
+                                onClick = { onSendQuestion(prompt) },
+                                label = { Text(prompt) }
+                            )
                         }
                     }
                 }
             }
-
-            items(messages, key = { it.messageId }) { msg ->
-                ChatMessageBubble(
-                    message = msg,
-                    onCitationPageClick = onCitationPageClick
-                )
-            }
         }
 
-        // Live Tool Calling status indicator bar
+        // Live Tool Calling status bar
         if (!toolCallStatus.isNullOrBlank()) {
             Surface(
                 modifier = Modifier
@@ -173,10 +270,7 @@ fun ChatPanel(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp
-                    )
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                     Text(
                         text = toolCallStatus,
                         style = MaterialTheme.typography.labelMedium,
@@ -212,7 +306,7 @@ fun ChatPanel(
                                     contentDescription = "圈选截图",
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier
-                                        .size(56.dp)
+                                        .size(52.dp)
                                         .clip(RoundedCornerShape(6.dp))
                                 )
                                 Spacer(Modifier.width(8.dp))
@@ -255,11 +349,11 @@ fun ChatPanel(
 
         HorizontalDivider()
 
-        // Input area
+        // Input area (automatically lifted above soft keyboard by imePadding)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(10.dp),
+                .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -295,113 +389,14 @@ fun ChatPanel(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun ChatMessageBubble(
-    message: ChatMessageEntity,
-    onCitationPageClick: (Int, String?) -> Unit
-) {
-    val isUser = message.role == "user"
-    val containerColor = if (isUser) {
-        MaterialTheme.colorScheme.primaryContainer
-    } else {
-        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
-    }
-
-    val pageRefs = remember(message.content, message.citedBlockIdsJson) {
-        extractPageCitations(message.content, message.citedBlockIdsJson)
-    }
-
-    Box(
-        modifier = Modifier.fillMaxWidth(),
-        contentAlignment = if (isUser) Alignment.CenterEnd else Alignment.CenterStart
-    ) {
-        Surface(
-            modifier = Modifier.fillMaxWidth(if (isUser) 0.86f else 0.96f),
-            shape = RoundedCornerShape(14.dp),
-            color = containerColor
-        ) {
-            Column(modifier = Modifier.padding(12.dp)) {
-                Text(
-                    text = if (isUser) "你" else "AI 学术助手",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Spacer(Modifier.height(4.dp))
-
-                if (!message.imageAttachmentPath.isNullOrBlank()) {
-                    val bmp = remember(message.imageAttachmentPath) {
-                        val f = File(message.imageAttachmentPath)
-                        if (f.exists()) runCatching { BitmapFactory.decodeFile(f.absolutePath) }.getOrNull() else null
-                    }
-                    if (bmp != null) {
-                        Image(
-                            bitmap = bmp.asImageBitmap(),
-                            contentDescription = "提问选区",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(120.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(MaterialTheme.colorScheme.surface)
-                        )
-                        Spacer(Modifier.height(6.dp))
-                    }
-                }
-
-                Text(
-                    text = message.content,
-                    style = MaterialTheme.typography.bodyMedium
-                )
-
-                if (!isUser && pageRefs.isNotEmpty()) {
-                    Spacer(Modifier.height(8.dp))
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        pageRefs.forEach { (page1Based, blockId) ->
-                            Surface(
-                                shape = RoundedCornerShape(16.dp),
-                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
-                                modifier = Modifier.clickable {
-                                    onCitationPageClick((page1Based - 1).coerceAtLeast(0), blockId)
-                                }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Icon(
-                                        Icons.Default.FindInPage,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(14.dp),
-                                        tint = MaterialTheme.colorScheme.primary
-                                    )
-                                    Text(
-                                        text = "Page $page1Based",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+private fun parseCitedIds(citedBlockIdsJson: String?): List<String> {
+    if (citedBlockIdsJson.isNullOrBlank()) return emptyList()
+    return runCatching {
+        Json.parseToJsonElement(citedBlockIdsJson).jsonArray.map { it.jsonPrimitive.content }
+    }.getOrDefault(emptyList())
 }
 
-private fun extractPageCitations(content: String, citedBlockIdsJson: String?): List<Pair<Int, String?>> {
-    val citedBlockIds = runCatching {
-        if (citedBlockIdsJson.isNullOrBlank()) emptyList()
-        else Json.parseToJsonElement(citedBlockIdsJson).jsonArray.map { it.jsonPrimitive.content }
-    }.getOrDefault(emptyList())
-
+private fun extractPageCitations(content: String, citedBlockIds: List<String>): List<Pair<Int, String?>> {
     val explicitPages = Regex("""\[Page\s+(\d+)]""", RegexOption.IGNORE_CASE)
         .findAll(content)
         .mapNotNull { it.groupValues[1].toIntOrNull() }
@@ -415,7 +410,6 @@ private fun extractPageCitations(content: String, citedBlockIdsJson: String?): L
         }
     }
 
-    // Fallback to pages from citedBlockIds
     val seen = linkedSetOf<Int>()
     val result = mutableListOf<Pair<Int, String?>>()
     for (bid in citedBlockIds) {

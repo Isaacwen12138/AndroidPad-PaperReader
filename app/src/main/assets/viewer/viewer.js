@@ -11,21 +11,22 @@
   function renderMarkdownHtml(text) {
     if (!text) return "";
     if (md) {
-      // Protect LaTeX blocks from markdown-it underscore/backslash mangling
+      // Protect all LaTeX delimiters from markdown-it underscore/backslash mangling
       const placeholders = [];
-      let protectedText = text.replace(/\$\$([\s\S]+?)\$\$/g, function (match) {
-        const idx = placeholders.length;
-        placeholders.push(match);
-        return "@@MATH_BLOCK_" + idx + "@@";
-      });
-      protectedText = protectedText.replace(/\$([^\n$]+?)\$/g, function (match) {
-        const idx = placeholders.length;
-        placeholders.push(match);
-        return "@@MATH_INLINE_" + idx + "@@";
-      });
+      function protectMath(regex, src) {
+        return src.replace(regex, function (match) {
+          const idx = placeholders.length;
+          placeholders.push(match);
+          return "@@MATH_EXPR_" + idx + "@@";
+        });
+      }
+      let protectedText = protectMath(/\$\$([\s\S]+?)\$\$/g, text);
+      protectedText = protectMath(/\\\[([\s\S]+?)\\\]/g, protectedText);
+      protectedText = protectMath(/\\\(([\s\S]+?)\\\)/g, protectedText);
+      protectedText = protectMath(/\$([^\n$]+?)\$/g, protectedText);
 
       let html = md.render(protectedText);
-      html = html.replace(/@@MATH_(?:BLOCK|INLINE)_(\d+)@@/g, function (_, i) {
+      html = html.replace(/@@MATH_EXPR_(\d+)@@/g, function (_, i) {
         return placeholders[Number(i)] || "";
       });
       return html;

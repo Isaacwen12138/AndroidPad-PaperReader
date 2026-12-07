@@ -49,6 +49,51 @@ class OpenAiClient @Inject constructor(
         return if (clean.endsWith("/chat/completions")) clean else "$clean/chat/completions"
     }
 
+    private fun buildModelsEndpoint(baseUrl: String): String {
+        val clean = baseUrl.trim().trimEnd('/')
+            .removeSuffix("/chat/completions")
+            .trimEnd('/')
+        return if (clean.endsWith("/models")) clean else "$clean/models"
+    }
+
+    /**
+     * 调用 OpenAI 兼容 GET /models 自动拉取当前 Endpoint 支持的模型列表
+     */
+    suspend fun fetchModels(baseUrl: String, apiKey: String): Result<List<String>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                require(baseUrl.isNotBlank() && apiKey.isNotBlank()) { "请先填写 Base URL 和 API Key" }
+                val request = Request.Builder()
+                    .url(buildModelsEndpoint(baseUrl))
+                    .header("Authorization", "Bearer ${apiKey.trim()}")
+                    .header("Accept", "application/json")
+                    .get()
+                    .build()
+
+                okHttpClient.newCall(request).execute().use { response ->
+                    val bodyStr = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        throw IOException("获取模型列表失败 (HTTP ${response.code}): ${bodyStr.take(200)}")
+                    }
+                    val root = json.parseToJsonElement(bodyStr)
+                    val modelsArray = when (root) {
+                        is JsonObject -> root["data"]?.jsonArray ?: root["models"]?.jsonArray
+                        is JsonArray -> root
+                        else -> null
+                    } ?: throw IOException("模型列表响应格式不支持")
+
+                    modelsArray.mapNotNull { elem ->
+                        when (elem) {
+                            is JsonObject -> elem["id"]?.jsonPrimitive?.contentOrNull
+                                ?: elem["name"]?.jsonPrimitive?.contentOrNull
+                            is JsonPrimitive -> elem.contentOrNull
+                            else -> null
+                        }?.trim()?.takeIf { it.isNotEmpty() }
+                    }.distinct().sorted()
+                }
+            }
+        }
+
     /**
      * SSE 流式文本生成（用于学术逐段翻译）
      */

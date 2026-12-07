@@ -14,6 +14,8 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -26,13 +28,16 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOff
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.LibraryBooks
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Search
@@ -40,9 +45,11 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Sort
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
+import androidx.compose.material.icons.filled.TravelExplore
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
@@ -84,6 +91,7 @@ import kotlinx.serialization.json.jsonPrimitive
 fun LibraryScreen(
     state: WorkspaceUiState,
     onImportPdf: () -> Unit,
+    onOpenOnlineSearch: () -> Unit,
     onOpenDocument: (DocumentEntity) -> Unit,
     onSelectInspected: (String?) -> Unit,
     onFilterChange: (LibraryFilter) -> Unit,
@@ -105,7 +113,9 @@ fun LibraryScreen(
         collectionId: String?,
         notes: String
     ) -> Unit,
+    onAutoEnrichMetadata: (String) -> Unit,
     onDeleteDocument: (String) -> Unit,
+    onSwitchEndpointProfile: (String) -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -113,6 +123,7 @@ fun LibraryScreen(
     var renamingCollection by remember { mutableStateOf<CollectionEntity?>(null) }
     var deletingDocument by remember { mutableStateOf<DocumentEntity?>(null) }
     var showSortMenu by remember { mutableStateOf(false) }
+    var showEndpointMenu by remember { mutableStateOf(false) }
 
     val allTags = remember(state.documents) {
         state.documents
@@ -254,10 +265,50 @@ fun LibraryScreen(
                     }
                 }
 
+                OutlinedButton(onClick = onOpenOnlineSearch) {
+                    Icon(Icons.Default.TravelExplore, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("在线搜论文")
+                }
+
                 Button(onClick = onImportPdf) {
                     Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("导入 PDF")
+                }
+
+                if (state.settings.profiles.size > 1) {
+                    Box {
+                        OutlinedButton(onClick = { showEndpointMenu = true }) {
+                            Icon(Icons.Default.Hub, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = state.settings.activeProfile?.name ?: "Endpoint",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Icon(Icons.Default.ArrowDropDown, contentDescription = null, modifier = Modifier.size(16.dp))
+                        }
+                        DropdownMenu(
+                            expanded = showEndpointMenu,
+                            onDismissRequest = { showEndpointMenu = false }
+                        ) {
+                            state.settings.profiles.forEach { profile ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (profile.id == state.settings.activeProfileId) "✓ ${profile.name}" else profile.name,
+                                            fontWeight = if (profile.id == state.settings.activeProfileId) FontWeight.Bold else FontWeight.Normal
+                                        )
+                                    },
+                                    onClick = {
+                                        onSwitchEndpointProfile(profile.id)
+                                        showEndpointMenu = false
+                                    }
+                                )
+                            }
+                        }
+                    }
                 }
 
                 IconButton(onClick = onOpenSettings) {
@@ -449,7 +500,9 @@ fun LibraryScreen(
                 PaperInspectorPane(
                     doc = inspectedDoc,
                     collections = state.collections,
+                    isEnrichingMetadata = state.enrichingMetadataDocHash == inspectedDoc.docHash,
                     onOpenDocument = { onOpenDocument(inspectedDoc) },
+                    onAutoEnrichMetadata = { onAutoEnrichMetadata(inspectedDoc.docHash) },
                     onSaveMetadata = { title, authors, venue, year, doi, tags, colId, notes ->
                         onSaveMetadata(inspectedDoc.docHash, title, authors, venue, year, doi, tags, colId, notes)
                     },
@@ -716,7 +769,9 @@ private fun SmallBadge(text: String, color: Color) {
 private fun PaperInspectorPane(
     doc: DocumentEntity,
     collections: List<CollectionEntity>,
+    isEnrichingMetadata: Boolean,
     onOpenDocument: () -> Unit,
+    onAutoEnrichMetadata: () -> Unit,
     onSaveMetadata: (
         title: String,
         authors: String,
@@ -745,6 +800,8 @@ private fun PaperInspectorPane(
     Column(
         modifier = modifier
             .background(MaterialTheme.colorScheme.surface)
+            .navigationBarsPadding()
+            .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -776,6 +833,22 @@ private fun PaperInspectorPane(
             Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
             Text("打开双栏阅读与批注")
+        }
+
+        OutlinedButton(
+            onClick = onAutoEnrichMetadata,
+            enabled = !isEnrichingMetadata,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            if (isEnrichingMetadata) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(8.dp))
+                Text("正在联网获取元信息…")
+            } else {
+                Icon(Icons.Default.CloudSync, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("联网自动补全元信息")
+            }
         }
 
         HorizontalDivider()

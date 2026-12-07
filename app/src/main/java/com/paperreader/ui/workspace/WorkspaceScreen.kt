@@ -28,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.BorderColor
 import androidx.compose.material.icons.filled.CheckCircle
@@ -36,11 +37,14 @@ import androidx.compose.material.icons.filled.CloseFullscreen
 import androidx.compose.material.icons.filled.CropFree
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -57,7 +61,9 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -74,6 +80,7 @@ import com.paperreader.domain.model.InkTool
 import com.paperreader.domain.model.RightPaneTab
 import com.paperreader.ui.chat.ChatPanel
 import com.paperreader.ui.library.LibraryScreen
+import com.paperreader.ui.library.OnlinePaperSearchDialog
 import com.paperreader.ui.pdf.PdfPane
 import com.paperreader.ui.settings.SettingsDialog
 import com.paperreader.ui.translation.TranslationPane
@@ -137,6 +144,7 @@ fun WorkspaceScreen(
                     onUndo = viewModel::undoInk,
                     onRedo = viewModel::redoInk,
                     onTriggerParse = { viewModel.triggerMinerUParse(force = true) },
+                    onSwitchEndpointProfile = viewModel::switchEndpointProfile,
                     onSwapPanes = viewModel::toggleSwapPanes,
                     onToggleRightPane = viewModel::toggleRightPaneCollapsed,
                     onOpenSettings = { viewModel.setShowSettings(true) }
@@ -149,6 +157,7 @@ fun WorkspaceScreen(
                 LibraryScreen(
                     state = state,
                     onImportPdf = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
+                    onOpenOnlineSearch = { viewModel.setShowOnlineSearch(true) },
                     onOpenDocument = viewModel::openDocument,
                     onSelectInspected = viewModel::selectInspectedDocument,
                     onFilterChange = viewModel::setLibraryFilter,
@@ -160,7 +169,9 @@ fun WorkspaceScreen(
                     onDeleteCollection = viewModel::deleteCollection,
                     onToggleStarred = viewModel::toggleStarred,
                     onSaveMetadata = viewModel::updateDocumentMetadata,
+                    onAutoEnrichMetadata = viewModel::autoEnrichMetadata,
                     onDeleteDocument = viewModel::deleteDocument,
+                    onSwitchEndpointProfile = viewModel::switchEndpointProfile,
                     onOpenSettings = { viewModel.setShowSettings(true) },
                     modifier = Modifier.padding(innerPadding)
                 )
@@ -195,8 +206,24 @@ fun WorkspaceScreen(
     if (state.showSettingsDialog) {
         SettingsDialog(
             initialConfig = state.settings,
+            onFetchModels = viewModel::fetchModelsForEndpoint,
             onDismiss = { viewModel.setShowSettings(false) },
             onSave = viewModel::saveSettings
+        )
+    }
+
+    if (state.showOnlineSearchDialog) {
+        OnlinePaperSearchDialog(
+            query = state.onlineSearchQuery,
+            source = state.onlineSearchSource,
+            results = state.onlineSearchResults,
+            isSearching = state.isSearchingOnline,
+            downloadingPaperId = state.downloadingPaperId,
+            onQueryChange = viewModel::updateOnlineSearchQuery,
+            onSourceChange = viewModel::updateOnlineSearchSource,
+            onSearch = viewModel::searchOnlinePapers,
+            onDownloadAndImport = viewModel::downloadOnlinePaper,
+            onDismiss = { viewModel.setShowOnlineSearch(false) }
         )
     }
 }
@@ -349,10 +376,12 @@ private fun ReaderTopToolbar(
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onTriggerParse: () -> Unit,
+    onSwitchEndpointProfile: (String) -> Unit,
     onSwapPanes: () -> Unit,
     onToggleRightPane: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
+    var showEndpointMenu by remember { mutableStateOf(false) }
     Surface(
         tonalElevation = 3.dp,
         shadowElevation = 2.dp,
@@ -491,6 +520,54 @@ private fun ReaderTopToolbar(
                         status = state.activeDocument.parseStatus,
                         onClick = onTriggerParse
                     )
+                }
+
+                // Quick Endpoint Switcher Pill
+                if (state.settings.profiles.isNotEmpty()) {
+                    Box {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { showEndpointMenu = true }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(Icons.Default.Hub, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Text(
+                                    text = state.settings.activeProfile?.name ?: "Endpoint",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Icon(Icons.Default.ArrowDropDown, contentDescription = null, modifier = Modifier.size(15.dp))
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = showEndpointMenu,
+                            onDismissRequest = { showEndpointMenu = false }
+                        ) {
+                            state.settings.profiles.forEach { profile ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (profile.id == state.settings.activeProfileId) "✓ ${profile.name}" else profile.name,
+                                            fontWeight = if (profile.id == state.settings.activeProfileId) FontWeight.Bold else FontWeight.Normal
+                                        )
+                                    },
+                                    onClick = {
+                                        onSwitchEndpointProfile(profile.id)
+                                        showEndpointMenu = false
+                                    }
+                                )
+                            }
+                        }
+                    }
                 }
 
                 // Swap Left/Right Panes Button

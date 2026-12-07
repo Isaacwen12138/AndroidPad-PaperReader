@@ -14,6 +14,9 @@ import com.paperreader.data.local.PaperBlockEntity
 import com.paperreader.data.local.ParseStatus
 import com.paperreader.data.local.SettingsDataStore
 import com.paperreader.data.remote.MinerUClient
+import com.paperreader.data.remote.OnlinePaperClient
+import com.paperreader.data.remote.OnlineSearchSource
+import com.paperreader.domain.model.OnlinePaperItem
 import com.paperreader.ui.pdf.PdfPageRenderer
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
@@ -37,6 +40,7 @@ class DocumentRepository @Inject constructor(
     private val inkStrokeDao: InkStrokeDao,
     private val chatMessageDao: ChatMessageDao,
     private val minerUClient: MinerUClient,
+    private val onlinePaperClient: OnlinePaperClient,
     private val pdfPageRenderer: PdfPageRenderer,
     private val settingsDataStore: SettingsDataStore,
     private val json: Json
@@ -189,6 +193,119 @@ class DocumentRepository @Inject constructor(
             documentDao.upsert(entity)
             entity
         }
+
+    /**
+     * 在线搜索 arXiv / Semantic Scholar / CrossRef 论文
+     */
+    suspend fun searchOnlinePapers(
+        query: String,
+        source: OnlineSearchSource = OnlineSearchSource.ALL
+    ): List<OnlinePaperItem> = onlinePaperClient.searchPapers(query, source)
+
+    /**
+     * 从在线搜索结果下载 PDF 并自动写入完整元信息到论文库
+     */
+    suspend fun downloadAndImportOnlinePaper(
+        paper: OnlinePaperItem,
+        targetCollectionId: String? = null
+    ): DocumentEntity = withContext(Dispatchers.IO) {
+        val pdfUrl = paper.pdfUrl ?: throw IllegalStateException("该论文暂无开放获取 PDF 直链")
+        val tempFile = File(context.cacheDir, "dl_${System.currentTimeMillis()}.pdf")
+        try {
+            onlinePaperClient.downloadPdfToFile(pdfUrl, tempFile)
+
+            val sha256 = MessageDigest.getInstance("SHA-256")
+            tempFile.inputStream().use { input ->
+                val buf = ByteArray(16 * 1024)
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    sha256.update(buf, 0, read)
+                }
+            }
+            val docHash = sha256.digest().joinToString("") { "%02x".format(it) }
+            val paperDir = File(context.filesDir, "papers/$docHash").apply { mkdirs() }
+            val destFile = File(paperDir, "source.pdf")
+            tempFile.copyTo(destFile, overwrite = true)
+
+            val existing = documentDao.getByHash(docHash)
+            val idTag = paper.doi.ifBlank { if (paper.arxivId.isNotBlank()) "arXiv:${paper.arxivId}" else "" }
+            if (existing != null) {
+                val merged = existing.copy(
+                    title = existing.title.ifBlank { paper.title },
+                    authors = existing.authors.ifBlank { paper.authors },
+                    venue = existing.venue.ifBlank { paper.venue },
+                    year = existing.year.ifBlank { paper.year },
+                    doi = existing.doi.ifBlank { idTag },
+                    collectionId = existing.collectionId ?: targetCollectionId,
+                    updatedAt = System.currentTimeMillis()
+                )
+                documentDao.upsert(merged)
+                return@withContext merged
+            }
+
+            val pageCount = pdfPageRenderer.openDocument(destFile).coerceAtLeast(1)
+            val now = System.currentTimeMillis()
+            val entity = DocumentEntity(
+                docHash = docHash,
+                title = paper.title,
+                fileUri = destFile.absolutePath,
+                pageCount = pageCount,
+                parseStatus = ParseStatus.PENDING,
+                mineruTaskId = null,
+                glossaryJson = null,
+                lastReadPage = 0,
+                updatedAt = now,
+                authors = paper.authors,
+                venue = paper.venue,
+                year = paper.year,
+                doi = idTag,
+                tagsJson = json.encodeToString(listOfNotNull(paper.source.takeIf { it.isNotBlank() })),
+                collectionId = targetCollectionId,
+                isStarred = false,
+                notes = paper.abstractText.take(1200),
+                createdAt = now
+            )
+            documentDao.upsert(entity)
+            entity
+        } finally {
+            tempFile.delete()
+        }
+    }
+
+    /**
+     * 自动联网查询并补全本地论文的元信息（标题、作者、年份、期刊/会议、DOI/arXiv）
+     */
+    suspend fun autoEnrichMetadata(docHash: String): Result<DocumentEntity> = withContext(Dispatchers.IO) {
+        runCatching {
+            val doc = documentDao.getByHash(docHash) ?: throw IllegalStateException("文档不存在")
+            val firstTitleBlock = paperBlockDao.getTitleBlocks(docHash).firstOrNull()?.rawContent
+                ?.replace(Regex("^#+\\s*"), "")
+                ?.trim()
+            val queryTitle = firstTitleBlock?.takeIf { it.length >= 8 } ?: doc.title
+
+            val matched = onlinePaperClient.lookupBestMetadata(
+                title = queryTitle,
+                existingDoi = doc.doi
+            ) ?: throw IllegalStateException("未在 arXiv / Semantic Scholar / CrossRef 找到匹配文献")
+
+            val idVal = matched.doi.ifBlank {
+                if (matched.arxivId.isNotBlank()) "arXiv:${matched.arxivId}" else doc.doi
+            }
+            val updated = doc.copy(
+                title = matched.title.ifBlank { doc.title },
+                authors = matched.authors.ifBlank { doc.authors },
+                venue = matched.venue.ifBlank { doc.venue },
+                year = matched.year.ifBlank { doc.year },
+                doi = idVal,
+                notes = if (doc.notes.isBlank() && matched.abstractText.isNotBlank()) {
+                    matched.abstractText.take(1200)
+                } else doc.notes
+            )
+            documentDao.upsert(updated)
+            updated
+        }
+    }
 
     suspend fun parseDocumentWithMinerU(docHash: String, force: Boolean = false): Result<Int> {
         val doc = documentDao.getByHash(docHash) ?: return Result.failure(IllegalStateException("文档不存在"))
