@@ -8,6 +8,22 @@
       })
     : null;
 
+  function renderLatexToHtml(expr, displayMode) {
+    if (window.katex && typeof window.katex.renderToString === "function") {
+      try {
+        return window.katex.renderToString(expr.trim(), {
+          displayMode: displayMode,
+          throwOnError: false,
+          strict: false,
+          trust: true
+        });
+      } catch (e) {
+        console.warn("KaTeX renderToString warning:", e);
+      }
+    }
+    return displayMode ? "$$" + expr + "$$" : "$" + expr + "$";
+  }
+
   function renderMarkdown(text) {
     if (!text) return "";
     if (!md) {
@@ -19,22 +35,22 @@
     }
 
     const placeholders = [];
-    function protect(regex, src) {
-      return src.replace(regex, function (match) {
+    function protect(regex, src, displayMode) {
+      return src.replace(regex, function (_, inner) {
         const idx = placeholders.length;
-        placeholders.push(match);
-        return "@@MATH_" + idx + "@@";
+        placeholders.push(renderLatexToHtml(inner, displayMode));
+        return "MATHPLACEHOLDER" + idx + "ENDMATH";
       });
     }
 
     let safe = text;
-    safe = protect(/\$\$([\s\S]+?)\$\$/g, safe);
-    safe = protect(/\\\[([\s\S]+?)\\\]/g, safe);
-    safe = protect(/\\\(([\s\S]+?)\\\)/g, safe);
-    safe = protect(/\$([^\n$]+?)\$/g, safe);
+    safe = protect(/\$\$([\s\S]+?)\$\$/g, safe, true);
+    safe = protect(/\\\[([\s\S]+?)\\\]/g, safe, true);
+    safe = protect(/\\\(([\s\S]+?)\\\)/g, safe, false);
+    safe = protect(/\$([^\n$]+?)\$/g, safe, false);
 
     let html = md.render(safe);
-    html = html.replace(/@@MATH_(\d+)@@/g, function (_, i) {
+    html = html.replace(/MATHPLACEHOLDER(\d+)ENDMATH/g, function (_, i) {
       return placeholders[Number(i)] || "";
     });
     return html;

@@ -8,25 +8,41 @@
       })
     : null;
 
+  function renderLatexToHtml(expr, displayMode) {
+    if (window.katex && typeof window.katex.renderToString === "function") {
+      try {
+        return window.katex.renderToString(expr.trim(), {
+          displayMode: displayMode,
+          throwOnError: false,
+          strict: false,
+          trust: true
+        });
+      } catch (e) {
+        console.warn("KaTeX renderToString warning:", e);
+      }
+    }
+    return displayMode ? "$$" + expr + "$$" : "$" + expr + "$";
+  }
+
   function renderMarkdownHtml(text) {
     if (!text) return "";
     if (md) {
-      // Protect all LaTeX delimiters from markdown-it underscore/backslash mangling
+      // Protect and directly render all LaTeX delimiters via KaTeX
       const placeholders = [];
-      function protectMath(regex, src) {
-        return src.replace(regex, function (match) {
+      function protectMath(regex, src, displayMode) {
+        return src.replace(regex, function (_, inner) {
           const idx = placeholders.length;
-          placeholders.push(match);
-          return "@@MATH_EXPR_" + idx + "@@";
+          placeholders.push(renderLatexToHtml(inner, displayMode));
+          return "MATHPLACEHOLDER" + idx + "ENDMATH";
         });
       }
-      let protectedText = protectMath(/\$\$([\s\S]+?)\$\$/g, text);
-      protectedText = protectMath(/\\\[([\s\S]+?)\\\]/g, protectedText);
-      protectedText = protectMath(/\\\(([\s\S]+?)\\\)/g, protectedText);
-      protectedText = protectMath(/\$([^\n$]+?)\$/g, protectedText);
+      let protectedText = protectMath(/\$\$([\s\S]+?)\$\$/g, text, true);
+      protectedText = protectMath(/\\\[([\s\S]+?)\\\]/g, protectedText, true);
+      protectedText = protectMath(/\\\(([\s\S]+?)\\\)/g, protectedText, false);
+      protectedText = protectMath(/\$([^\n$]+?)\$/g, protectedText, false);
 
       let html = md.render(protectedText);
-      html = html.replace(/@@MATH_EXPR_(\d+)@@/g, function (_, i) {
+      html = html.replace(/MATHPLACEHOLDER(\d+)ENDMATH/g, function (_, i) {
         return placeholders[Number(i)] || "";
       });
       return html;
