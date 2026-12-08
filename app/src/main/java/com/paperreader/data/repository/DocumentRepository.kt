@@ -127,8 +127,8 @@ class DocumentRepository @Inject constructor(
     suspend fun deleteDocument(docHash: String) = withContext(Dispatchers.IO) {
         chatMessageDao.clearForDoc(docHash)
         inkStrokeDao.deleteForDoc(docHash)
-        whiteboardDao.deleteAllItemsForDoc(docHash)
-        whiteboardDao.deleteAllStrokesForDoc(docHash)
+        whiteboardDao.clearItemsForDoc(docHash)
+        whiteboardDao.clearStrokesForDoc(docHash)
         paperBlockDao.deleteForDoc(docHash)
         documentDao.deleteByHash(docHash)
         runCatching {

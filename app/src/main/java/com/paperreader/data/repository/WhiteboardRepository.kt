@@ -32,6 +32,36 @@ class WhiteboardRepository @Inject constructor(
         whiteboardDao.upsertItem(item)
     }
 
+    suspend fun addExcerptCard(
+        docHash: String,
+        pageIdx: Int,
+        bboxJson: String,
+        imagePath: String,
+        worldX: Float,
+        worldY: Float,
+        worldWidth: Float,
+        worldHeight: Float
+    ): WhiteboardItemEntity {
+        val item = WhiteboardItemEntity(
+            itemId = java.util.UUID.randomUUID().toString(),
+            docHash = docHash,
+            pageIdx = pageIdx,
+            bboxJson = bboxJson,
+            imagePath = imagePath,
+            worldX = worldX,
+            worldY = worldY,
+            worldWidth = worldWidth,
+            worldHeight = worldHeight,
+            createdAt = System.currentTimeMillis()
+        )
+        whiteboardDao.upsertItem(item)
+        return item
+    }
+
+    suspend fun updateItem(item: WhiteboardItemEntity) {
+        whiteboardDao.upsertItem(item)
+    }
+
     suspend fun updateItemBounds(itemId: String, x: Float, y: Float, w: Float, h: Float) {
         whiteboardDao.updateItemBounds(itemId, x, y, w, h)
     }
@@ -43,6 +73,10 @@ class WhiteboardRepository @Inject constructor(
     suspend fun saveStroke(stroke: WhiteboardStrokeEntity) {
         whiteboardDao.upsertStroke(stroke)
         record(stroke.docHash, WhiteboardCmd.AddStroke(stroke))
+    }
+
+    suspend fun eraseStrokes(docHash: String, strokeIds: List<String>) {
+        replaceStrokes(docHash, strokeIds, emptyList())
     }
 
     suspend fun replaceStrokes(
