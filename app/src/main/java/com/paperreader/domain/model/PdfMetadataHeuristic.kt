@@ -143,6 +143,14 @@ object PdfMetadataHeuristic {
     private fun looksLikeAuthorLine(line: String): Boolean {
         val commaCount = line.count { it == ',' }
         if (commaCount >= 2) return true
+        if (commaCount == 1) {
+            val parts = line.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+            val allLookLikeNames = parts.size == 2 && parts.all { p ->
+                val words = p.split(Regex("\\s+")).filter { it.isNotEmpty() }
+                words.size in 2..3 && words.all { w -> w.first().isUpperCase() }
+            }
+            if (allLookLikeNames) return true
+        }
         if (line.contains("*") || line.contains("†") || line.contains("‡")) return true
         if (Regex("""\b(Department|Institute|Laboratory|School|Google|Meta|Microsoft|OpenAI|DeepMind)\b""", RegexOption.IGNORE_CASE).containsMatchIn(line)) {
             return true
