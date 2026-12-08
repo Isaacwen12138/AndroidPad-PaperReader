@@ -11,9 +11,11 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         DocumentEntity::class,
         PaperBlockEntity::class,
         InkStrokeEntity::class,
-        ChatMessageEntity::class
+        ChatMessageEntity::class,
+        WhiteboardItemEntity::class,
+        WhiteboardStrokeEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = true
 )
 abstract class PaperReaderDatabase : RoomDatabase() {
@@ -22,9 +24,50 @@ abstract class PaperReaderDatabase : RoomDatabase() {
     abstract fun paperBlockDao(): PaperBlockDao
     abstract fun inkStrokeDao(): InkStrokeDao
     abstract fun chatMessageDao(): ChatMessageDao
+    abstract fun whiteboardDao(): WhiteboardDao
 
     companion object {
         const val DB_NAME = "paper_reader.db"
+
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `whiteboard_items` (
+                        `itemId` TEXT NOT NULL,
+                        `docHash` TEXT NOT NULL,
+                        `pageIdx` INTEGER NOT NULL,
+                        `bboxJson` TEXT NOT NULL,
+                        `imagePath` TEXT NOT NULL,
+                        `caption` TEXT NOT NULL DEFAULT '',
+                        `worldX` REAL NOT NULL,
+                        `worldY` REAL NOT NULL,
+                        `worldWidth` REAL NOT NULL,
+                        `worldHeight` REAL NOT NULL,
+                        `zIndex` INTEGER NOT NULL DEFAULT 0,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`itemId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_whiteboard_items_docHash` ON `whiteboard_items` (`docHash`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `whiteboard_strokes` (
+                        `strokeId` TEXT NOT NULL,
+                        `docHash` TEXT NOT NULL,
+                        `toolType` TEXT NOT NULL,
+                        `colorArgb` INTEGER NOT NULL,
+                        `brushSize` REAL NOT NULL,
+                        `strokeDataBlob` BLOB NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`strokeId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_whiteboard_strokes_docHash` ON `whiteboard_strokes` (`docHash`)")
+            }
+        }
 
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {

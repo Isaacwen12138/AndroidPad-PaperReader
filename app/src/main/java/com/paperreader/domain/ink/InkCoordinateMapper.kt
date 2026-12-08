@@ -70,22 +70,22 @@ object InkCoordinateMapper {
      * 屏幕像素画笔粗细 -> 相对页面宽度的归一化粗细
      */
     fun screenBrushSizeToNormalized(screenSizePx: Float, pageDisplayWidth: Float): Float {
-        if (pageDisplayWidth <= 0f) return 0.0035f
-        return (screenSizePx / pageDisplayWidth).coerceIn(0.0008f, 0.12f)
+        if (pageDisplayWidth <= 0f) return 0.0022f
+        return (screenSizePx / pageDisplayWidth).coerceIn(0.0003f, 0.12f)
     }
 
     /**
-     * 相对页面宽度的归一化粗细 -> 屏幕像素粗细
+     * 相对页面宽度的归一化粗细 -> 屏幕像素粗细（支持极细 0.6px 笔迹）
      */
     fun normalizedBrushSizeToScreen(normalizedSize: Float, pageDisplayWidth: Float): Float {
-        return (normalizedSize * pageDisplayWidth).coerceAtLeast(1.5f)
+        return (normalizedSize * pageDisplayWidth).coerceAtLeast(0.6f)
     }
 
     /**
      * 相对页面宽度的归一化粗细 -> 等比 Ink 空间粗细
      */
     fun normalizedBrushSizeToInkSpace(normalizedSize: Float): Float {
-        return (normalizedSize * PageTransformState.INK_REF_WIDTH).coerceAtLeast(0.8f)
+        return (normalizedSize * PageTransformState.INK_REF_WIDTH).coerceAtLeast(0.3f)
     }
 
     /**

@@ -129,11 +129,26 @@ class MinerUClient @Inject constructor(
             }
         }
 
-        // Step 3: Poll batch status
+        // Step 3 & 4: Poll batch status and download result
+        pollAndDownloadBatch(docHash = docHash, batchId = batchId, settings = settings)
+    }
+
+    /**
+     * 断点续传：继续轮询已创建的 batchId 并在完成后下载解压，避免暂停后重复上传 PDF。
+     */
+    suspend fun pollAndDownloadBatch(
+        docHash: String,
+        batchId: String,
+        settings: SettingsConfig
+    ): MinerUParseResult = withContext(Dispatchers.IO) {
+        require(settings.isMinerUConfigured) { "请先在设置页配置 MinerU API Endpoint 与 Token" }
+        val baseUrl = settings.mineruBaseUrl.trimEnd('/')
+        val token = settings.mineruToken.trim()
+
         var fullZipUrl: String? = null
         val maxAttempts = 180 // up to ~9 minutes at 3s interval
         for (attempt in 0 until maxAttempts) {
-            delay(3000L)
+            if (attempt > 0) delay(3000L)
             val pollReq = Request.Builder()
                 .url("$baseUrl/api/v4/extract-results/batch/$batchId")
                 .header("Authorization", "Bearer $token")

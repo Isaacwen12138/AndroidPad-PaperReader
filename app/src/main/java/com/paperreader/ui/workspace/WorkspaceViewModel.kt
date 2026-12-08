@@ -2,6 +2,7 @@ package com.paperreader.ui.workspace
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -12,11 +13,15 @@ import com.paperreader.data.local.InkStrokeEntity
 import com.paperreader.data.local.PaperBlockEntity
 import com.paperreader.data.local.ParseStatus
 import com.paperreader.data.local.SettingsDataStore
+import com.paperreader.data.local.WhiteboardItemEntity
+import com.paperreader.data.local.WhiteboardStrokeEntity
 import com.paperreader.data.remote.OnlineSearchSource
 import com.paperreader.data.remote.OpenAiClient
 import com.paperreader.data.repository.AiRepository
 import com.paperreader.data.repository.DocumentRepository
 import com.paperreader.data.repository.InkRepository
+import com.paperreader.data.repository.WhiteboardRepository
+import com.paperreader.domain.model.EraserMode
 import com.paperreader.domain.model.HighlightTarget
 import com.paperreader.domain.model.InkTool
 import com.paperreader.domain.model.InkToolConfig
@@ -104,11 +109,21 @@ data class WorkspaceUiState(
     val scrollTargetNormY: Float = 0f,
     val scrollRequestToken: Long = 0L,
 
-    // AI Q&A state
+    // AI Q&A & Unified Selection state
     val chatMessages: List<ChatMessageEntity> = emptyList(),
     val toolCallStatus: String? = null,
     val isSendingChat: Boolean = false,
     val lassoAttachment: LassoAttachment? = null,
+    val pendingSelection: LassoAttachment? = null,
+    val snippetTranslationText: String? = null,
+    val isTranslatingSnippet: Boolean = false,
+
+    // Infinite Whiteboard state (Scheme C)
+    val whiteboardItems: List<WhiteboardItemEntity> = emptyList(),
+    val whiteboardStrokes: List<WhiteboardStrokeEntity> = emptyList(),
+    val canUndoWhiteboard: Boolean = false,
+    val canRedoWhiteboard: Boolean = false,
+    val isWhiteboardFullscreen: Boolean = false,
 
     // Online Search & Metadata Auto-Enrich
     val showOnlineSearchDialog: Boolean = false,
@@ -129,6 +144,7 @@ class WorkspaceViewModel @Inject constructor(
     @ApplicationContext private val appContext: Context,
     private val documentRepository: DocumentRepository,
     private val inkRepository: InkRepository,
+    private val whiteboardRepository: WhiteboardRepository,
     private val aiRepository: AiRepository,
     private val openAiClient: OpenAiClient,
     private val pdfPageRenderer: PdfPageRenderer,
@@ -143,12 +159,15 @@ class WorkspaceViewModel @Inject constructor(
 
     private var docObserveJob: Job? = null
     private var strokesObserveJob: Job? = null
+    private var wbItemsObserveJob: Job? = null
+    private var wbStrokesObserveJob: Job? = null
     private var pageBlocksObserveJob: Job? = null
     private var chatObserveJob: Job? = null
     private var renderPagesJob: Job? = null
     private var prefetchSizesJob: Job? = null
     private var parseJob: Job? = null
     private var translateJob: Job? = null
+    private var snippetTranslateJob: Job? = null
 
     private var lastRenderedWidthPx: Int = 0
 
@@ -299,9 +318,6 @@ class WorkspaceViewModel @Inject constructor(
                         documentRepository.autoEnrichMetadata(doc.docHash)
                     }
                 }
-                if (doc.parseStatus != ParseStatus.DONE && _uiState.value.settings.isMinerUConfigured) {
-                    triggerMinerUParseForDoc(doc.docHash, force = false)
-                }
             }.onFailure { err ->
                 _snackbarEvents.tryEmit("导入 PDF 失败: ${err.message}")
             }
@@ -337,8 +353,16 @@ class WorkspaceViewModel @Inject constructor(
                 streamingTranslations = emptyMap(),
                 highlightTarget = null,
                 lassoAttachment = null,
+                pendingSelection = null,
+                snippetTranslationText = null,
+                isTranslatingSnippet = false,
+                isWhiteboardFullscreen = false,
+                whiteboardItems = emptyList(),
+                whiteboardStrokes = emptyList(),
                 canUndo = inkRepository.canUndo(doc.docHash),
                 canRedo = inkRepository.canRedo(doc.docHash),
+                canUndoWhiteboard = whiteboardRepository.canUndo(doc.docHash),
+                canRedoWhiteboard = whiteboardRepository.canRedo(doc.docHash),
                 scrollTargetPage = targetPage,
                 scrollTargetNormY = 0f,
                 scrollRequestToken = System.currentTimeMillis()
@@ -376,6 +400,26 @@ class WorkspaceViewModel @Inject constructor(
         chatObserveJob = viewModelScope.launch {
             aiRepository.observeChatMessages(doc.docHash).collectLatest { msgs ->
                 _uiState.update { it.copy(chatMessages = msgs) }
+            }
+        }
+
+        wbItemsObserveJob?.cancel()
+        wbItemsObserveJob = viewModelScope.launch {
+            whiteboardRepository.observeItems(doc.docHash).collectLatest { wbItems ->
+                _uiState.update { it.copy(whiteboardItems = wbItems) }
+            }
+        }
+
+        wbStrokesObserveJob?.cancel()
+        wbStrokesObserveJob = viewModelScope.launch {
+            whiteboardRepository.observeStrokes(doc.docHash).collectLatest { wbStrokes ->
+                _uiState.update {
+                    it.copy(
+                        whiteboardStrokes = wbStrokes,
+                        canUndoWhiteboard = whiteboardRepository.canUndo(doc.docHash),
+                        canRedoWhiteboard = whiteboardRepository.canRedo(doc.docHash)
+                    )
+                }
             }
         }
 
@@ -502,6 +546,26 @@ class WorkspaceViewModel @Inject constructor(
         }
     }
 
+    fun onParseChipClicked() {
+        val doc = _uiState.value.activeDocument ?: return
+        when (doc.parseStatus) {
+            ParseStatus.PARSING -> pauseMinerUParse()
+            ParseStatus.PAUSED -> triggerMinerUParseForDoc(doc.docHash, force = false)
+            ParseStatus.DONE -> triggerMinerUParseForDoc(doc.docHash, force = true)
+            else -> triggerMinerUParseForDoc(doc.docHash, force = false)
+        }
+    }
+
+    fun pauseMinerUParse() {
+        val doc = _uiState.value.activeDocument ?: return
+        parseJob?.cancel()
+        parseJob = null
+        viewModelScope.launch {
+            documentRepository.pauseMinerUParse(doc.docHash)
+            _snackbarEvents.tryEmit("已暂停 MinerU 解析，随时可点击继续")
+        }
+    }
+
     fun triggerMinerUParse(force: Boolean = true) {
         val doc = _uiState.value.activeDocument ?: return
         triggerMinerUParseForDoc(doc.docHash, force = force)
@@ -573,6 +637,10 @@ class WorkspaceViewModel @Inject constructor(
         _uiState.update { it.copy(toolConfig = it.toolConfig.copy(tool = tool)) }
     }
 
+    fun setEraserMode(mode: EraserMode) {
+        _uiState.update { it.copy(toolConfig = it.toolConfig.copy(eraserMode = mode)) }
+    }
+
     fun selectColor(colorArgb: Int) {
         _uiState.update { state ->
             val cfg = state.toolConfig
@@ -613,6 +681,19 @@ class WorkspaceViewModel @Inject constructor(
         val doc = _uiState.value.activeDocument ?: return
         viewModelScope.launch {
             inkRepository.eraseStrokes(doc.docHash, strokeIds)
+            _uiState.update {
+                it.copy(
+                    canUndo = inkRepository.canUndo(doc.docHash),
+                    canRedo = inkRepository.canRedo(doc.docHash)
+                )
+            }
+        }
+    }
+
+    fun onStrokesReplaced(removedIds: List<String>, addedStrokes: List<InkStrokeEntity>) {
+        val doc = _uiState.value.activeDocument ?: return
+        viewModelScope.launch {
+            inkRepository.replaceStrokes(doc.docHash, removedIds, addedStrokes)
             _uiState.update {
                 it.copy(
                     canUndo = inkRepository.canUndo(doc.docHash),
@@ -762,14 +843,195 @@ class WorkspaceViewModel @Inject constructor(
             }.onSuccess { attachment ->
                 _uiState.update {
                     it.copy(
-                        lassoAttachment = attachment,
-                        isRightPaneCollapsed = false,
-                        activeRightTab = RightPaneTab.QA_CHAT
+                        pendingSelection = attachment,
+                        snippetTranslationText = null,
+                        isTranslatingSnippet = false
                     )
                 }
-                _snackbarEvents.tryEmit("已将第 ${pageIdx + 1} 页圈选区域附加至 AI 问答输入框")
             }.onFailure { err ->
-                _snackbarEvents.tryEmit("AI 套索裁切失败: ${err.message}")
+                _snackbarEvents.tryEmit("选区裁切失败: ${err.message}")
+            }
+        }
+    }
+
+    fun dismissPendingSelection() {
+        _uiState.update { it.copy(pendingSelection = null) }
+    }
+
+    fun dismissSnippetTranslation() {
+        snippetTranslateJob?.cancel()
+        _uiState.update { it.copy(snippetTranslationText = null, isTranslatingSnippet = false) }
+    }
+
+    fun sendPendingSelectionToChat() {
+        val sel = _uiState.value.pendingSelection ?: return
+        _uiState.update {
+            it.copy(
+                pendingSelection = null,
+                lassoAttachment = sel,
+                isRightPaneCollapsed = false,
+                isWhiteboardFullscreen = false,
+                activeRightTab = RightPaneTab.QA_CHAT
+            )
+        }
+        _snackbarEvents.tryEmit("已将第 ${sel.pageIdx + 1} 页选区附加至 AI 问答输入框")
+    }
+
+    fun translatePendingSelection() {
+        val sel = _uiState.value.pendingSelection ?: return
+        val doc = _uiState.value.activeDocument ?: return
+        snippetTranslateJob?.cancel()
+        _uiState.update {
+            it.copy(
+                pendingSelection = null,
+                snippetTranslationText = "",
+                isTranslatingSnippet = true
+            )
+        }
+        snippetTranslateJob = viewModelScope.launch {
+            val result = aiRepository.translateSnippet(
+                docHash = doc.docHash,
+                rawText = sel.matchedText,
+                imagePath = sel.imagePath,
+                onStreaming = { partial ->
+                    _uiState.update { it.copy(snippetTranslationText = partial) }
+                }
+            )
+            _uiState.update { it.copy(isTranslatingSnippet = false) }
+            result.onFailure { err ->
+                _uiState.update { it.copy(snippetTranslationText = null) }
+                _snackbarEvents.tryEmit("片段翻译失败: ${err.message}")
+            }
+        }
+    }
+
+    fun pinPendingSelectionToWhiteboard() {
+        val sel = _uiState.value.pendingSelection ?: return
+        val doc = _uiState.value.activeDocument ?: return
+        viewModelScope.launch {
+            val (cardW, cardH) = withContext(Dispatchers.IO) {
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(sel.imagePath, opts)
+                val w = opts.outWidth.coerceAtLeast(1)
+                val h = opts.outHeight.coerceAtLeast(1)
+                val baseW = 420f
+                val aspect = (h.toFloat() / w.toFloat()).coerceIn(0.25f, 2.8f)
+                baseW to (baseW * aspect)
+            }
+            val existing = _uiState.value.whiteboardItems
+            val offsetY = existing.maxOfOrNull { it.worldY + it.worldHeight + 36f } ?: 40f
+            whiteboardRepository.addExcerptCard(
+                docHash = doc.docHash,
+                pageIdx = sel.pageIdx,
+                bboxJson = sel.bbox.toJsonArrayString(),
+                imagePath = sel.imagePath,
+                worldX = 40f,
+                worldY = offsetY,
+                worldWidth = cardW,
+                worldHeight = cardH
+            )
+            _uiState.update {
+                it.copy(
+                    pendingSelection = null,
+                    isRightPaneCollapsed = false,
+                    activeRightTab = RightPaneTab.WHITEBOARD
+                )
+            }
+            _snackbarEvents.tryEmit("已贴到无界白板，可自由拖拽卡片与手写批注")
+        }
+    }
+
+    // --- Infinite Whiteboard Actions ---
+
+    fun openWhiteboardQuick() {
+        _uiState.update { state ->
+            if (state.activeRightTab == RightPaneTab.WHITEBOARD && !state.isRightPaneCollapsed) {
+                state.copy(isWhiteboardFullscreen = !state.isWhiteboardFullscreen)
+            } else {
+                state.copy(
+                    activeRightTab = RightPaneTab.WHITEBOARD,
+                    isRightPaneCollapsed = false
+                )
+            }
+        }
+    }
+
+    fun toggleWhiteboardFullscreen() {
+        _uiState.update { it.copy(isWhiteboardFullscreen = !it.isWhiteboardFullscreen) }
+    }
+
+    fun onWhiteboardStrokeCommitted(entity: WhiteboardStrokeEntity) {
+        viewModelScope.launch {
+            whiteboardRepository.saveStroke(entity)
+            _uiState.update {
+                it.copy(
+                    canUndoWhiteboard = whiteboardRepository.canUndo(entity.docHash),
+                    canRedoWhiteboard = whiteboardRepository.canRedo(entity.docHash)
+                )
+            }
+        }
+    }
+
+    fun onWhiteboardStrokesReplaced(removedIds: List<String>, added: List<WhiteboardStrokeEntity>) {
+        val doc = _uiState.value.activeDocument ?: return
+        viewModelScope.launch {
+            whiteboardRepository.replaceStrokes(doc.docHash, removedIds, added)
+            _uiState.update {
+                it.copy(
+                    canUndoWhiteboard = whiteboardRepository.canUndo(doc.docHash),
+                    canRedoWhiteboard = whiteboardRepository.canRedo(doc.docHash)
+                )
+            }
+        }
+    }
+
+    fun onWhiteboardStrokesErased(strokeIds: List<String>) {
+        val doc = _uiState.value.activeDocument ?: return
+        viewModelScope.launch {
+            whiteboardRepository.eraseStrokes(doc.docHash, strokeIds)
+            _uiState.update {
+                it.copy(
+                    canUndoWhiteboard = whiteboardRepository.canUndo(doc.docHash),
+                    canRedoWhiteboard = whiteboardRepository.canRedo(doc.docHash)
+                )
+            }
+        }
+    }
+
+    fun onWhiteboardItemUpdated(item: WhiteboardItemEntity) {
+        viewModelScope.launch {
+            whiteboardRepository.updateItem(item)
+        }
+    }
+
+    fun onWhiteboardItemDeleted(itemId: String) {
+        viewModelScope.launch {
+            whiteboardRepository.deleteItem(itemId)
+        }
+    }
+
+    fun undoWhiteboard() {
+        val doc = _uiState.value.activeDocument ?: return
+        viewModelScope.launch {
+            whiteboardRepository.undo(doc.docHash)
+            _uiState.update {
+                it.copy(
+                    canUndoWhiteboard = whiteboardRepository.canUndo(doc.docHash),
+                    canRedoWhiteboard = whiteboardRepository.canRedo(doc.docHash)
+                )
+            }
+        }
+    }
+
+    fun redoWhiteboard() {
+        val doc = _uiState.value.activeDocument ?: return
+        viewModelScope.launch {
+            whiteboardRepository.redo(doc.docHash)
+            _uiState.update {
+                it.copy(
+                    canUndoWhiteboard = whiteboardRepository.canUndo(doc.docHash),
+                    canRedoWhiteboard = whiteboardRepository.canRedo(doc.docHash)
+                )
             }
         }
     }
@@ -927,9 +1189,6 @@ class WorkspaceViewModel @Inject constructor(
                     openDocument(doc)
                 } else {
                     _snackbarEvents.tryEmit("已下载《${doc.title}》并加入论文库")
-                }
-                if (doc.parseStatus != ParseStatus.DONE && _uiState.value.settings.isMinerUConfigured) {
-                    triggerMinerUParseForDoc(doc.docHash, force = false)
                 }
             }.onFailure { err ->
                 _uiState.update { it.copy(downloadingPaperId = null) }

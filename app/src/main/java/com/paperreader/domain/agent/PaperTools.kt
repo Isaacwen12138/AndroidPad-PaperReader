@@ -6,6 +6,7 @@ import android.util.Base64
 import com.paperreader.data.local.DocumentDao
 import com.paperreader.data.local.PaperBlockDao
 import com.paperreader.data.local.searchFullText
+import com.paperreader.data.remote.WebSearchClient
 import com.paperreader.domain.model.NormalizedBBox
 import com.paperreader.ui.pdf.PdfPageRenderer
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -34,12 +35,13 @@ data class ToolExecutionOutput(
 )
 
 /**
- * 5 个本地 PDF Tool 实现（符合 SPEC.md 3.4）：
+ * 6 个端侧/联网 Tool 实现：
  * 1. get_outline()
  * 2. search_blocks(query)
  * 3. read_page_blocks(start_page, end_page)  -- 单次强制最多读取 3 页
  * 4. get_reference(ref_id)
  * 5. render_region_image(page_idx, bbox)
+ * 6. web_search(query)  -- 免费免 Key 联网检索背景知识与外部文献
  */
 @Singleton
 class PaperTools @Inject constructor(
@@ -47,6 +49,7 @@ class PaperTools @Inject constructor(
     private val documentDao: DocumentDao,
     private val paperBlockDao: PaperBlockDao,
     private val pdfPageRenderer: PdfPageRenderer,
+    private val webSearchClient: WebSearchClient,
     private val json: Json
 ) {
 
@@ -138,6 +141,22 @@ class PaperTools @Inject constructor(
                 required = listOf("page_idx", "bbox")
             )
         )
+        add(
+            toolDef(
+                name = "web_search",
+                description = "联网搜索论文之外的学术背景知识、术语定义、前置方法、数据集说明或最新相关文献（免费免 Key 接口）。",
+                properties = buildJsonObject {
+                    put(
+                        "query",
+                        buildJsonObject {
+                            put("type", JsonPrimitive("string"))
+                            put("description", JsonPrimitive("联网搜索关键词，英文学术术语或中英文短语均可"))
+                        }
+                    )
+                },
+                required = listOf("query")
+            )
+        )
     }
 
     fun humanStatusFor(toolName: String, argumentsJson: String): String {
@@ -160,6 +179,10 @@ class PaperTools @Inject constructor(
             "render_region_image" -> {
                 val p = (args?.get("page_idx")?.jsonPrimitive?.intOrNull ?: 0) + 1
                 "正在截取第 $p 页区域图像…"
+            }
+            "web_search" -> {
+                val q = args?.get("query")?.jsonPrimitive?.contentOrNull.orEmpty()
+                "正在联网搜索「$q」…"
             }
             else -> "正在执行本地工具 $toolName…"
         }
@@ -195,6 +218,9 @@ class PaperTools @Inject constructor(
                 else NormalizedBBox(0f, 0f, 1f, 1f)
                 execRenderRegionImage(docHash, pageIdx, bbox)
             }
+            "web_search" -> execWebSearch(
+                query = args["query"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            )
             else -> ToolExecutionOutput("未知工具: $toolName")
         }
     }
@@ -360,6 +386,22 @@ class PaperTools @Inject constructor(
             referencedBlockIds = overlapping.map { it.blockId },
             base64ImageDataUri = dataUri
         )
+    }
+
+    private suspend fun execWebSearch(query: String): ToolExecutionOutput {
+        if (query.isBlank()) return ToolExecutionOutput("联网搜索关键词为空")
+        val hits = webSearchClient.search(query, maxResults = 6)
+        if (hits.isEmpty()) {
+            return ToolExecutionOutput("联网搜索「$query」暂未返回结果，请尝试精简或更换英文关键词。")
+        }
+        val sb = StringBuilder()
+        sb.appendLine("联网搜索「$query」返回 ${hits.size} 条结果：")
+        hits.forEachIndexed { idx, hit ->
+            sb.appendLine("${idx + 1}. [${hit.source}] ${hit.title}")
+            if (hit.snippet.isNotBlank()) sb.appendLine("   摘要: ${hit.snippet}")
+            if (hit.url.isNotBlank()) sb.appendLine("   链接: ${hit.url}")
+        }
+        return ToolExecutionOutput(textResult = sb.toString())
     }
 
     private fun toolDef(

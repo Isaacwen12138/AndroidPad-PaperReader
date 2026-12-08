@@ -228,3 +228,39 @@ interface ChatMessageDao {
     @Query("DELETE FROM chat_messages WHERE docHash = :docHash")
     suspend fun clearForDoc(docHash: String)
 }
+
+@Dao
+interface WhiteboardDao {
+    @Query("SELECT * FROM whiteboard_items WHERE docHash = :docHash ORDER BY zIndex ASC, createdAt ASC")
+    fun observeItems(docHash: String): Flow<List<WhiteboardItemEntity>>
+
+    @Query("SELECT * FROM whiteboard_strokes WHERE docHash = :docHash ORDER BY createdAt ASC")
+    fun observeStrokes(docHash: String): Flow<List<WhiteboardStrokeEntity>>
+
+    @Query("SELECT * FROM whiteboard_strokes WHERE strokeId IN (:strokeIds)")
+    suspend fun getStrokesByIds(strokeIds: List<String>): List<WhiteboardStrokeEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertItem(item: WhiteboardItemEntity)
+
+    @Query("UPDATE whiteboard_items SET worldX = :worldX, worldY = :worldY, worldWidth = :worldWidth, worldHeight = :worldHeight WHERE itemId = :itemId")
+    suspend fun updateItemBounds(itemId: String, worldX: Float, worldY: Float, worldWidth: Float, worldHeight: Float)
+
+    @Query("DELETE FROM whiteboard_items WHERE itemId = :itemId")
+    suspend fun deleteItem(itemId: String)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertStroke(stroke: WhiteboardStrokeEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertStrokes(strokes: List<WhiteboardStrokeEntity>)
+
+    @Query("DELETE FROM whiteboard_strokes WHERE strokeId IN (:strokeIds)")
+    suspend fun deleteStrokesByIds(strokeIds: List<String>)
+
+    @Query("DELETE FROM whiteboard_items WHERE docHash = :docHash")
+    suspend fun clearItemsForDoc(docHash: String)
+
+    @Query("DELETE FROM whiteboard_strokes WHERE docHash = :docHash")
+    suspend fun clearStrokesForDoc(docHash: String)
+}

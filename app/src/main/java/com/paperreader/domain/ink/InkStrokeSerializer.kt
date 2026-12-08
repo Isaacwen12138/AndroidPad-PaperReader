@@ -8,6 +8,7 @@ import androidx.ink.strokes.MutableStrokeInputBatch
 import androidx.ink.strokes.Stroke
 import androidx.ink.strokes.StrokeInput
 import com.paperreader.data.local.InkStrokeEntity
+import com.paperreader.data.local.WhiteboardStrokeEntity
 import com.paperreader.domain.model.InkTool
 import com.paperreader.domain.model.NormalizedStrokePoint
 import com.paperreader.domain.model.RenderableInkStroke
@@ -131,7 +132,7 @@ object InkStrokeSerializer {
             family = brushFamily,
             colorIntArgb = entity.colorArgb,
             size = inkBrushSize,
-            epsilon = 0.25f
+            epsilon = 0.12f
         )
 
         val batch = MutableStrokeInputBatch()
@@ -191,7 +192,52 @@ object InkStrokeSerializer {
             family = family,
             colorIntArgb = colorArgb,
             size = screenSize,
-            epsilon = 0.2f
+            epsilon = 0.12f
         )
+    }
+
+    /**
+     * 将白板世界坐标实体重建为 Jetpack Ink Stroke（直接位于白板世界坐标系）
+     */
+    fun toWhiteboardStroke(entity: WhiteboardStrokeEntity): Pair<Stroke, Boolean>? {
+        val points = deserializePoints(entity.strokeDataBlob)
+        if (points.isEmpty()) return null
+
+        val isHighlighter = entity.toolType == InkTool.HIGHLIGHTER.name
+        val brushFamily = if (isHighlighter) StockBrushes.highlighter() else StockBrushes.pressurePen()
+        val brush = Brush.createWithColorIntArgb(
+            family = brushFamily,
+            colorIntArgb = entity.colorArgb,
+            size = entity.brushSize.coerceAtLeast(0.6f),
+            epsilon = 0.12f
+        )
+
+        val batch = MutableStrokeInputBatch()
+        val scratch = StrokeInput()
+        var lastTime = 0L
+
+        for ((idx, pt) in points.withIndex()) {
+            val monotonicTime = if (idx == 0) pt.elapsedTimeMillis.coerceAtLeast(0L)
+            else maxOf(pt.elapsedTimeMillis, lastTime)
+            lastTime = monotonicTime
+
+            val validPressure = if (pt.pressure in 0f..1f) pt.pressure else StrokeInput.NO_PRESSURE
+            val validTilt = if (pt.tiltRadians in 0f..1.5708f) pt.tiltRadians else StrokeInput.NO_TILT
+            val validOrientation = if (pt.orientationRadians in 0f..6.2832f) pt.orientationRadians else StrokeInput.NO_ORIENTATION
+
+            scratch.update(
+                x = pt.x,
+                y = pt.y,
+                elapsedTimeMillis = monotonicTime,
+                toolType = InputToolType.STYLUS,
+                pressure = validPressure,
+                tiltRadians = validTilt,
+                orientationRadians = validOrientation
+            )
+            runCatching { batch.add(scratch) }
+        }
+
+        if (batch.size == 0) return null
+        return Stroke(brush = brush, inputs = batch) to isHighlighter
     }
 }

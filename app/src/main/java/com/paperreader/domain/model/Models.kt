@@ -65,16 +65,22 @@ enum class InkTool(val label: String) {
     PEN("钢笔"),
     HIGHLIGHTER("荧光笔"),
     ERASER("橡皮擦"),
-    LASSO("AI 套索")
+    LASSO("选区")
+}
+
+enum class EraserMode(val label: String) {
+    PARTIAL("局部擦"),
+    WHOLE_STROKE("整笔擦")
 }
 
 data class InkToolConfig(
     val tool: InkTool = InkTool.PEN,
+    val eraserMode: EraserMode = EraserMode.PARTIAL,
     val penColorArgb: Int = 0xFF1A237E.toInt(),
     val highlighterColorArgb: Int = 0x66FFEB3B,
-    val penSizeNormalized: Float = 0.0035f,
-    val highlighterSizeNormalized: Float = 0.022f,
-    val eraserRadiusNormalized: Float = 0.018f
+    val penSizeNormalized: Float = 0.0022f,
+    val highlighterSizeNormalized: Float = 0.020f,
+    val eraserRadiusNormalized: Float = 0.016f
 ) {
     val activeColorArgb: Int
         get() = if (tool == InkTool.HIGHLIGHTER) highlighterColorArgb else penColorArgb
@@ -172,5 +178,6 @@ data class OnlinePaperItem(
 
 enum class RightPaneTab(val label: String) {
     TRANSLATION("双语译文"),
-    QA_CHAT("AI 问答")
+    QA_CHAT("AI 问答"),
+    WHITEBOARD("无界白板")
 }

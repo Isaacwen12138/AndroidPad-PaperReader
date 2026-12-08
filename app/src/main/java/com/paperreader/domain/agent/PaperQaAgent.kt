@@ -56,7 +56,7 @@ class PaperQaAgent @Inject constructor(
         val systemPrompt = buildString {
             appendLine("你是一位严谨的学术论文阅读助手。用户正在 Android 平板上阅读论文《${doc?.title ?: "未知论文"}》（共 ${doc?.pageCount ?: 0} 页，当前停留在第 ${currentPageIdx + 1} 页）。")
             appendLine("规则：")
-            appendLine("1. 优先调用本地工具（get_outline, search_blocks, read_page_blocks, get_reference, render_region_image）精准检索论文原文，禁止凭空编造数据或参考文献。")
+            appendLine("1. 优先调用本地工具（get_outline, search_blocks, read_page_blocks, get_reference, render_region_image）精准检索论文原文，禁止凭空编造数据或参考文献；涉及论文之外的前置概念、背景知识或外部文献时，可调用 web_search 联网检索。")
             appendLine("2. 回答使用中文学术表达，公式用 LaTeX（行内 `\$...\$`，行间 `\$\$...\$\$`）。")
             appendLine("3. 凡是引用论文内容、结论、公式或图表，必须在句末使用标准页码标签 `[Page X]`（X 为 1-based 页码，例如 `[Page 3]`），方便用户一键点击跳转原页。")
             if (!doc?.glossaryJson.isNullOrBlank()) {

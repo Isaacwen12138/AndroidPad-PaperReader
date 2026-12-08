@@ -30,10 +30,13 @@ import com.paperreader.data.local.InkStrokeEntity
 import com.paperreader.domain.ink.InkCoordinateMapper
 import com.paperreader.domain.ink.InkHitTester
 import com.paperreader.domain.ink.InkStrokeSerializer
+import com.paperreader.domain.ink.InkStrokeSplitter
+import com.paperreader.domain.model.EraserMode
 import com.paperreader.domain.model.HighlightTarget
 import com.paperreader.domain.model.InkTool
 import com.paperreader.domain.model.InkToolConfig
 import com.paperreader.domain.model.NormalizedBBox
+import com.paperreader.domain.model.NormalizedStrokePoint
 import com.paperreader.domain.model.PageTransformState
 import com.paperreader.domain.model.PdfDocumentLayout
 import com.paperreader.domain.model.RenderableInkStroke
@@ -68,6 +71,7 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
 
     var onStrokeCommitted: ((InkStrokeEntity) -> Unit)? = null
     var onStrokesErased: ((List<String>) -> Unit)? = null
+    var onStrokesReplaced: ((removedIds: List<String>, addedStrokes: List<InkStrokeEntity>) -> Unit)? = null
     var onNormalizedTap: ((pageIdx: Int, nx: Float, ny: Float) -> Unit)? = null
     var onLassoCompleted: ((pageIdx: Int, bbox: NormalizedBBox) -> Unit)? = null
     var onVisiblePagesChanged: ((centerPage: Int, renderPages: List<Int>, targetWidthPx: Int) -> Unit)? = null
@@ -111,6 +115,7 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
     private var lastEraserScreenY: Float = 0f
     private val eraserTrailPath = Path()
     private val pendingErasedStrokeIds = linkedSetOf<String>()
+    private val pendingAddedStrokes = linkedMapOf<String, InkStrokeEntity>()
 
     // AI Lasso state
     private var isLassoing: Boolean = false
@@ -725,6 +730,7 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
         lastEraserScreenX = sx
         lastEraserScreenY = sy
         pendingErasedStrokeIds.clear()
+        pendingAddedStrokes.clear()
         eraserTrailPath.reset()
         eraserTrailPath.moveTo(sx, sy)
         sweepEraseSegmentScreen(sx, sy, sx, sy)
@@ -732,10 +738,18 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
     }
 
     private fun finishInstantErase() {
-        if (isErasing && pendingErasedStrokeIds.isNotEmpty()) {
-            onStrokesErased?.invoke(pendingErasedStrokeIds.toList())
+        if (isErasing && (pendingErasedStrokeIds.isNotEmpty() || pendingAddedStrokes.isNotEmpty())) {
+            if (pendingAddedStrokes.isNotEmpty()) {
+                onStrokesReplaced?.invoke(
+                    pendingErasedStrokeIds.toList(),
+                    pendingAddedStrokes.values.toList()
+                )
+            } else {
+                onStrokesErased?.invoke(pendingErasedStrokeIds.toList())
+            }
         }
         pendingErasedStrokeIds.clear()
+        pendingAddedStrokes.clear()
         isErasing = false
         showEraserCursor = false
         eraserTrailPath.reset()
@@ -790,7 +804,9 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
     }
 
     /**
-     * 即时几何碰撞擦除：将屏幕线段映射至各可见页的等比 Ink 空间，命中即刻从干墨层移除并重绘
+     * 即时几何碰撞擦除：
+     * - EraserMode.PARTIAL（默认）：调用 InkStrokeSplitter 对命中的笔迹按橡皮轨迹精准切分（擦哪里哪里消失）
+     * - EraserMode.WHOLE_STROKE：整条笔迹碰撞即移除
      */
     private fun sweepEraseSegmentScreen(startSx: Float, startSy: Float, endSx: Float, endSy: Float) {
         val eraserRadiusInk = InkCoordinateMapper.normalizedBrushSizeToInkSpace(toolConfig.eraserRadiusNormalized)
@@ -803,18 +819,80 @@ class PdfAnnotationSurfaceView(context: Context) : FrameLayout(context) {
             val (sInkX, sInkY) = InkCoordinateMapper.mapPointWithMatrix(startSx, startSy, screenToInk)
             val (eInkX, eInkY) = InkCoordinateMapper.mapPointWithMatrix(endSx, endSy, screenToInk)
 
-            val hits = InkHitTester.findHitStrokeIds(
-                strokes = pageStrokes,
-                startInkX = sInkX,
-                startInkY = sInkY,
-                endInkX = eInkX,
-                endInkY = eInkY,
-                eraserRadiusInk = eraserRadiusInk
-            )
-            if (hits.isNotEmpty()) {
-                val hitSet = hits.toSet()
-                pendingErasedStrokeIds.addAll(hitSet)
-                pageStrokes.removeAll { it.entity.strokeId in hitSet }
+            if (toolConfig.eraserMode == EraserMode.WHOLE_STROKE) {
+                val hits = InkHitTester.findHitStrokeIds(
+                    strokes = pageStrokes,
+                    startInkX = sInkX,
+                    startInkY = sInkY,
+                    endInkX = eInkX,
+                    endInkY = eInkY,
+                    eraserRadiusInk = eraserRadiusInk
+                )
+                if (hits.isNotEmpty()) {
+                    val hitSet = hits.toSet()
+                    for (id in hitSet) {
+                        if (pendingAddedStrokes.remove(id) == null) {
+                            pendingErasedStrokeIds.add(id)
+                        }
+                    }
+                    pageStrokes.removeAll { it.entity.strokeId in hitSet }
+                }
+            } else {
+                val aspect = layout.pageAspectRatio(pageIdx)
+                val updatedList = mutableListOf<RenderableInkStroke>()
+                var pageModified = false
+
+                for (item in pageStrokes) {
+                    val normPts = InkStrokeSerializer.deserializePoints(item.entity.strokeDataBlob)
+                    if (normPts.isEmpty()) continue
+                    val inkPts = normPts.map { pt ->
+                        val (ix, iy) = InkCoordinateMapper.normalizedToInkSpace(pt.x, pt.y, aspect)
+                        pt.copy(x = ix, y = iy)
+                    }
+                    val fragments = InkStrokeSplitter.splitStrokeByEraserSegment(
+                        points = inkPts,
+                        segStartX = sInkX,
+                        segStartY = sInkY,
+                        segEndX = eInkX,
+                        segEndY = eInkY,
+                        eraserRadius = eraserRadiusInk
+                    )
+                    if (fragments == null) {
+                        updatedList.add(item)
+                    } else {
+                        pageModified = true
+                        val origId = item.entity.strokeId
+                        if (pendingAddedStrokes.remove(origId) == null) {
+                            pendingErasedStrokeIds.add(origId)
+                        }
+                        for (fragInkPts in fragments) {
+                            val fragNormPts = fragInkPts.map { pt ->
+                                val (nx, ny) = InkCoordinateMapper.inkSpaceToNormalized(pt.x, pt.y, aspect)
+                                NormalizedStrokePoint(
+                                    x = nx,
+                                    y = ny,
+                                    pressure = pt.pressure,
+                                    tiltRadians = pt.tiltRadians,
+                                    orientationRadians = pt.orientationRadians,
+                                    elapsedTimeMillis = pt.elapsedTimeMillis
+                                )
+                            }
+                            val newEntity = item.entity.copy(
+                                strokeId = UUID.randomUUID().toString(),
+                                strokeDataBlob = InkStrokeSerializer.serializePoints(fragNormPts),
+                                createdAt = System.currentTimeMillis()
+                            )
+                            InkStrokeSerializer.toRenderableStroke(newEntity, aspect)?.let { renderable ->
+                                pendingAddedStrokes[newEntity.strokeId] = newEntity
+                                updatedList.add(renderable)
+                            }
+                        }
+                    }
+                }
+                if (pageModified) {
+                    pageStrokes.clear()
+                    pageStrokes.addAll(updatedList)
+                }
             }
         }
     }

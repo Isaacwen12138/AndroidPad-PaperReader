@@ -8,23 +8,36 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CenterFocusWeak
 import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DashboardCustomize
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -41,6 +54,7 @@ import com.paperreader.data.local.DocumentEntity
 import com.paperreader.data.local.InkStrokeEntity
 import com.paperreader.domain.model.HighlightTarget
 import com.paperreader.domain.model.InkToolConfig
+import com.paperreader.domain.model.LassoAttachment
 import com.paperreader.domain.model.NormalizedBBox
 import kotlin.math.roundToInt
 
@@ -61,8 +75,17 @@ fun PdfPane(
     onVisiblePagesChanged: (centerPage: Int, renderPages: List<Int>, targetWidthPx: Int) -> Unit,
     onStrokeCommitted: (InkStrokeEntity) -> Unit,
     onStrokesErased: (List<String>) -> Unit,
+    onStrokesReplaced: (List<String>, List<InkStrokeEntity>) -> Unit,
     onNormalizedTap: (pageIdx: Int, nx: Float, ny: Float) -> Unit,
     onLassoCompleted: (pageIdx: Int, bbox: NormalizedBBox) -> Unit,
+    pendingSelection: LassoAttachment? = null,
+    snippetTranslationText: String? = null,
+    isTranslatingSnippet: Boolean = false,
+    onTranslateSelection: () -> Unit = {},
+    onPinSelectionToWhiteboard: () -> Unit = {},
+    onAskAiSelection: () -> Unit = {},
+    onDismissSelection: () -> Unit = {},
+    onDismissSnippetTranslation: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var zoomScale by remember { mutableFloatStateOf(1f) }
@@ -109,6 +132,7 @@ fun PdfPane(
                     viewHolder[0] = view
                     view.onStrokeCommitted = onStrokeCommitted
                     view.onStrokesErased = onStrokesErased
+                    view.onStrokesReplaced = onStrokesReplaced
                     view.onNormalizedTap = onNormalizedTap
                     view.onLassoCompleted = onLassoCompleted
                     view.onVisiblePagesChanged = onVisiblePagesChanged
@@ -155,6 +179,109 @@ fun PdfPane(
                             style = MaterialTheme.typography.labelMedium,
                             color = Color.White,
                             fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            // Floating 3-Action Bar when user finishes a PDF selection
+            if (pendingSelection != null) {
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 14.dp),
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 8.dp,
+                    shadowElevation = 8.dp
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "已选 P.${pendingSelection.pageIdx + 1}",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        FilledTonalButton(onClick = onTranslateSelection) {
+                            Icon(Icons.Default.Translate, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("翻译此段", style = MaterialTheme.typography.labelMedium)
+                        }
+                        FilledTonalButton(onClick = onPinSelectionToWhiteboard) {
+                            Icon(Icons.Default.DashboardCustomize, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("贴到白板", style = MaterialTheme.typography.labelMedium)
+                        }
+                        FilledTonalButton(onClick = onAskAiSelection) {
+                            Icon(Icons.Default.AutoAwesome, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("问 AI", style = MaterialTheme.typography.labelMedium)
+                        }
+                        IconButton(onClick = onDismissSelection, modifier = Modifier.size(30.dp)) {
+                            Icon(Icons.Default.Close, contentDescription = "取消选区", modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+
+            // Floating Snippet Translation Result Card
+            if (snippetTranslationText != null || isTranslatingSnippet) {
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(start = 16.dp, end = 16.dp, bottom = 68.dp)
+                        .widthIn(max = 560.dp)
+                        .fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 8.dp,
+                    shadowElevation = 8.dp
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Translate,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = if (isTranslatingSnippet) "片段翻译中…" else "自选片段译文",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                if (isTranslatingSnippet) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(13.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                }
+                            }
+                            TextButton(onClick = onDismissSnippetTranslation) {
+                                Text("关闭", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                        Text(
+                            text = snippetTranslationText.orEmpty().ifBlank { "正在识别并翻译所选内容…" },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier
+                                .heightIn(max = 220.dp)
+                                .verticalScroll(rememberScrollState())
                         )
                     }
                 }

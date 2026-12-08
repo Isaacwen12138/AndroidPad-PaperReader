@@ -37,10 +37,13 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.CloseFullscreen
 import androidx.compose.material.icons.filled.CropFree
+import androidx.compose.material.icons.filled.DashboardCustomize
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.OpenInFull
+import androidx.compose.material.icons.filled.PauseCircleOutline
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SwapHoriz
@@ -79,6 +82,9 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.paperreader.data.local.ParseStatus
+import com.paperreader.data.local.WhiteboardItemEntity
+import com.paperreader.data.local.WhiteboardStrokeEntity
+import com.paperreader.domain.model.EraserMode
 import com.paperreader.domain.model.InkTool
 import com.paperreader.domain.model.RightPaneTab
 import com.paperreader.ui.chat.ChatPanel
@@ -87,6 +93,7 @@ import com.paperreader.ui.library.OnlinePaperSearchDialog
 import com.paperreader.ui.pdf.PdfPane
 import com.paperreader.ui.settings.SettingsDialog
 import com.paperreader.ui.translation.TranslationPane
+import com.paperreader.ui.whiteboard.WhiteboardPane
 import kotlinx.coroutines.flow.collectLatest
 
 private val PenColorPalette = listOf(
@@ -134,9 +141,13 @@ fun WorkspaceScreen(
         }
     }
 
-    // 论文阅读界面按系统返回键 / 侧滑返回时回到论文库，而不是直接退出 App
+    // 论文阅读界面按系统返回键：先退出全屏白板，再回到论文库，而不是直接退出 App
     BackHandler(enabled = state.currentScreen == AppScreen.READER) {
-        viewModel.backToLibrary()
+        if (state.isWhiteboardFullscreen) {
+            viewModel.toggleWhiteboardFullscreen()
+        } else {
+            viewModel.backToLibrary()
+        }
     }
 
     Scaffold(
@@ -148,11 +159,13 @@ fun WorkspaceScreen(
                     state = state,
                     onBackToLibrary = viewModel::backToLibrary,
                     onSelectTool = viewModel::selectTool,
+                    onSelectEraserMode = viewModel::setEraserMode,
                     onSelectColor = viewModel::selectColor,
                     onUpdateBrushSize = viewModel::updateBrushSize,
                     onUndo = viewModel::undoInk,
                     onRedo = viewModel::redoInk,
-                    onTriggerParse = { viewModel.triggerMinerUParse(force = true) },
+                    onParseChipClick = viewModel::onParseChipClicked,
+                    onOpenWhiteboardQuick = viewModel::openWhiteboardQuick,
                     onSwitchEndpointProfile = viewModel::switchEndpointProfile,
                     onSwapPanes = viewModel::toggleSwapPanes,
                     onToggleRightPane = viewModel::toggleRightPaneCollapsed,
@@ -194,8 +207,14 @@ fun WorkspaceScreen(
                     onVisiblePagesChanged = viewModel::onVisiblePagesChanged,
                     onStrokeCommitted = viewModel::onStrokeCommitted,
                     onStrokesErased = viewModel::onStrokesErased,
+                    onStrokesReplaced = viewModel::onStrokesReplaced,
                     onNormalizedTap = viewModel::onPdfNormalizedTap,
                     onLassoCompleted = viewModel::onLassoCompleted,
+                    onTranslateSelection = viewModel::translatePendingSelection,
+                    onPinSelectionToWhiteboard = viewModel::pinPendingSelectionToWhiteboard,
+                    onAskAiSelection = viewModel::sendPendingSelectionToChat,
+                    onDismissSelection = viewModel::dismissPendingSelection,
+                    onDismissSnippetTranslation = viewModel::dismissSnippetTranslation,
                     onAdjustSplitRatioDelta = viewModel::adjustSplitRatioByDelta,
                     onSelectRightTab = viewModel::selectRightTab,
                     onTranslationBlockClicked = viewModel::onTranslationBlockClicked,
@@ -204,6 +223,14 @@ fun WorkspaceScreen(
                     onClearLassoAttachment = viewModel::clearLassoAttachment,
                     onClearChat = viewModel::clearChatHistory,
                     onCitationPageClick = viewModel::onChatCitationClicked,
+                    onWbStrokeCommitted = viewModel::onWhiteboardStrokeCommitted,
+                    onWbStrokesReplaced = viewModel::onWhiteboardStrokesReplaced,
+                    onWbStrokesErased = viewModel::onWhiteboardStrokesErased,
+                    onWbItemUpdated = viewModel::onWhiteboardItemUpdated,
+                    onWbItemDeleted = viewModel::onWhiteboardItemDeleted,
+                    onWbUndo = viewModel::undoWhiteboard,
+                    onWbRedo = viewModel::redoWhiteboard,
+                    onToggleWbFullscreen = viewModel::toggleWhiteboardFullscreen,
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(innerPadding)
@@ -245,8 +272,14 @@ private fun ReaderDualPaneContent(
     onVisiblePagesChanged: (centerPage: Int, renderPages: List<Int>, targetWidthPx: Int) -> Unit,
     onStrokeCommitted: (com.paperreader.data.local.InkStrokeEntity) -> Unit,
     onStrokesErased: (List<String>) -> Unit,
+    onStrokesReplaced: (List<String>, List<com.paperreader.data.local.InkStrokeEntity>) -> Unit,
     onNormalizedTap: (pageIdx: Int, nx: Float, ny: Float) -> Unit,
     onLassoCompleted: (pageIdx: Int, bbox: com.paperreader.domain.model.NormalizedBBox) -> Unit,
+    onTranslateSelection: () -> Unit,
+    onPinSelectionToWhiteboard: () -> Unit,
+    onAskAiSelection: () -> Unit,
+    onDismissSelection: () -> Unit,
+    onDismissSnippetTranslation: () -> Unit,
     onAdjustSplitRatioDelta: (Float) -> Unit,
     onSelectRightTab: (RightPaneTab) -> Unit,
     onTranslationBlockClicked: (String) -> Unit,
@@ -255,8 +288,42 @@ private fun ReaderDualPaneContent(
     onClearLassoAttachment: () -> Unit,
     onClearChat: () -> Unit,
     onCitationPageClick: (Int, String?) -> Unit,
+    onWbStrokeCommitted: (WhiteboardStrokeEntity) -> Unit,
+    onWbStrokesReplaced: (List<String>, List<WhiteboardStrokeEntity>) -> Unit,
+    onWbStrokesErased: (List<String>) -> Unit,
+    onWbItemUpdated: (WhiteboardItemEntity) -> Unit,
+    onWbItemDeleted: (String) -> Unit,
+    onWbUndo: () -> Unit,
+    onWbRedo: () -> Unit,
+    onToggleWbFullscreen: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    if (state.isWhiteboardFullscreen && state.activeDocument != null) {
+        WhiteboardPane(
+            docHash = state.activeDocument.docHash,
+            items = state.whiteboardItems,
+            strokes = state.whiteboardStrokes,
+            toolConfig = state.toolConfig,
+            canUndo = state.canUndoWhiteboard,
+            canRedo = state.canRedoWhiteboard,
+            isFullscreen = true,
+            onStrokeCommitted = onWbStrokeCommitted,
+            onStrokesReplaced = onWbStrokesReplaced,
+            onStrokesErased = onWbStrokesErased,
+            onItemUpdated = onWbItemUpdated,
+            onItemDeleted = onWbItemDeleted,
+            onJumpToPdfPage = { pageIdx ->
+                onToggleWbFullscreen()
+                onJumpToPage(pageIdx)
+            },
+            onUndo = onWbUndo,
+            onRedo = onWbRedo,
+            onToggleFullscreen = onToggleWbFullscreen,
+            modifier = modifier.fillMaxSize()
+        )
+        return
+    }
+
     BoxWithConstraints(modifier = modifier) {
         val totalWidthPx = with(LocalDensity.current) { maxWidth.toPx() }.coerceAtLeast(1f)
 
@@ -278,8 +345,17 @@ private fun ReaderDualPaneContent(
                     onVisiblePagesChanged = onVisiblePagesChanged,
                     onStrokeCommitted = onStrokeCommitted,
                     onStrokesErased = onStrokesErased,
+                    onStrokesReplaced = onStrokesReplaced,
                     onNormalizedTap = onNormalizedTap,
-                    onLassoCompleted = onLassoCompleted
+                    onLassoCompleted = onLassoCompleted,
+                    pendingSelection = state.pendingSelection,
+                    snippetTranslationText = state.snippetTranslationText,
+                    isTranslatingSnippet = state.isTranslatingSnippet,
+                    onTranslateSelection = onTranslateSelection,
+                    onPinSelectionToWhiteboard = onPinSelectionToWhiteboard,
+                    onAskAiSelection = onAskAiSelection,
+                    onDismissSelection = onDismissSelection,
+                    onDismissSnippetTranslation = onDismissSnippetTranslation
                 )
             }
         }
@@ -327,6 +403,27 @@ private fun ReaderDualPaneContent(
                             onClearLassoAttachment = onClearLassoAttachment,
                             onClearChat = onClearChat,
                             onCitationPageClick = onCitationPageClick
+                        )
+                    }
+
+                    RightPaneTab.WHITEBOARD -> {
+                        WhiteboardPane(
+                            docHash = state.activeDocument?.docHash.orEmpty(),
+                            items = state.whiteboardItems,
+                            strokes = state.whiteboardStrokes,
+                            toolConfig = state.toolConfig,
+                            canUndo = state.canUndoWhiteboard,
+                            canRedo = state.canRedoWhiteboard,
+                            isFullscreen = false,
+                            onStrokeCommitted = onWbStrokeCommitted,
+                            onStrokesReplaced = onWbStrokesReplaced,
+                            onStrokesErased = onWbStrokesErased,
+                            onItemUpdated = onWbItemUpdated,
+                            onItemDeleted = onWbItemDeleted,
+                            onJumpToPdfPage = onJumpToPage,
+                            onUndo = onWbUndo,
+                            onRedo = onWbRedo,
+                            onToggleFullscreen = onToggleWbFullscreen
                         )
                     }
                 }
@@ -380,11 +477,13 @@ private fun ReaderTopToolbar(
     state: WorkspaceUiState,
     onBackToLibrary: () -> Unit,
     onSelectTool: (InkTool) -> Unit,
+    onSelectEraserMode: (EraserMode) -> Unit,
     onSelectColor: (Int) -> Unit,
     onUpdateBrushSize: (Float) -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
-    onTriggerParse: () -> Unit,
+    onParseChipClick: () -> Unit,
+    onOpenWhiteboardQuick: () -> Unit,
     onSwitchEndpointProfile: (String) -> Unit,
     onSwapPanes: () -> Unit,
     onToggleRightPane: () -> Unit,
@@ -465,11 +564,38 @@ private fun ReaderTopToolbar(
                 StylusToolChip(
                     selected = state.toolConfig.tool == InkTool.LASSO,
                     icon = Icons.Default.CropFree,
-                    label = "AI套索",
+                    label = "选区",
                     onClick = { onSelectTool(InkTool.LASSO) }
                 )
 
-                // Color Swatches & Brush Size Slider
+                // Eraser Mode Toggle (Partial vs Whole Stroke)
+                if (state.toolConfig.tool == InkTool.ERASER) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        EraserMode.entries.forEach { mode ->
+                            val selected = state.toolConfig.eraserMode == mode
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (selected) MaterialTheme.colorScheme.tertiaryContainer else Color.Transparent,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { onSelectEraserMode(mode) }
+                            ) {
+                                Text(
+                                    text = mode.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Color Swatches & Brush Size Slider (finer pen floor: 0.0005f..0.0080f)
                 if (state.toolConfig.tool == InkTool.PEN || state.toolConfig.tool == InkTool.HIGHLIGHTER) {
                     val palette = if (state.toolConfig.tool == InkTool.HIGHLIGHTER) {
                         HighlighterColorPalette
@@ -499,15 +625,15 @@ private fun ReaderTopToolbar(
                     }
 
                     val valueRange = if (state.toolConfig.tool == InkTool.HIGHLIGHTER) {
-                        0.012f..0.040f
+                        0.009f..0.036f
                     } else {
-                        0.0018f..0.009f
+                        0.0005f..0.0080f
                     }
                     Slider(
                         value = state.toolConfig.activeNormalizedSize.coerceIn(valueRange.start, valueRange.endInclusive),
                         onValueChange = onUpdateBrushSize,
                         valueRange = valueRange,
-                        modifier = Modifier.width(82.dp)
+                        modifier = Modifier.width(86.dp)
                     )
                 }
 
@@ -521,11 +647,19 @@ private fun ReaderTopToolbar(
 
                 VerticalDivider(modifier = Modifier.height(26.dp))
 
-                // MinerU Parse Status Pill
+                // Quick Whiteboard Launch / Fullscreen Toggle (Scheme C)
+                StylusToolChip(
+                    selected = state.activeRightTab == RightPaneTab.WHITEBOARD || state.isWhiteboardFullscreen,
+                    icon = Icons.Default.DashboardCustomize,
+                    label = if (state.isWhiteboardFullscreen) "退出白板" else "白板",
+                    onClick = onOpenWhiteboardQuick
+                )
+
+                // MinerU Parse Status Pill (Manual start + Pause + Resume)
                 if (state.activeDocument != null) {
                     ParseStatusChip(
                         status = state.activeDocument.parseStatus,
-                        onClick = onTriggerParse
+                        onClick = onParseChipClick
                     )
                 }
 
@@ -642,7 +776,8 @@ private fun StylusToolChip(
 private fun ParseStatusChip(status: String, onClick: () -> Unit) {
     val (bg, text, fg) = when (status) {
         ParseStatus.DONE -> Triple(Color(0xFFDCFCE7), "已解析", Color(0xFF166534))
-        ParseStatus.PARSING -> Triple(Color(0xFFDBEAFE), "解析中…", Color(0xFF1E40AF))
+        ParseStatus.PARSING -> Triple(Color(0xFFDBEAFE), "解析中·点此暂停", Color(0xFF1E40AF))
+        ParseStatus.PAUSED -> Triple(Color(0xFFFEF3C7), "已暂停·点此继续", Color(0xFF92400E))
         ParseStatus.FAILED -> Triple(Color(0xFFFEE2E2), "解析失败·重试", Color(0xFF991B1B))
         else -> Triple(Color(0xFFF1F5F9), "MinerU 解析", Color(0xFF334155))
     }
@@ -652,7 +787,7 @@ private fun ParseStatusChip(status: String, onClick: () -> Unit) {
         color = bg,
         modifier = Modifier
             .clip(RoundedCornerShape(16.dp))
-            .clickable(enabled = status != ParseStatus.PARSING, onClick = onClick)
+            .clickable(onClick = onClick)
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -660,11 +795,15 @@ private fun ParseStatusChip(status: String, onClick: () -> Unit) {
             horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             when (status) {
-                ParseStatus.PARSING -> CircularProgressIndicator(
-                    modifier = Modifier.size(13.dp),
-                    strokeWidth = 2.dp,
-                    color = fg
-                )
+                ParseStatus.PARSING -> {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(13.dp),
+                        strokeWidth = 2.dp,
+                        color = fg
+                    )
+                    Icon(Icons.Default.PauseCircleOutline, null, modifier = Modifier.size(14.dp), tint = fg)
+                }
+                ParseStatus.PAUSED -> Icon(Icons.Default.PlayArrow, null, modifier = Modifier.size(14.dp), tint = fg)
                 ParseStatus.DONE -> Icon(Icons.Default.CheckCircle, null, modifier = Modifier.size(14.dp), tint = fg)
                 ParseStatus.FAILED -> Icon(Icons.Default.ErrorOutline, null, modifier = Modifier.size(14.dp), tint = fg)
                 else -> Icon(Icons.Default.AutoFixHigh, null, modifier = Modifier.size(14.dp), tint = fg)

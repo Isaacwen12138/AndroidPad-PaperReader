@@ -13,12 +13,14 @@ import com.paperreader.data.local.PaperBlockDao
 import com.paperreader.data.local.PaperBlockEntity
 import com.paperreader.data.local.ParseStatus
 import com.paperreader.data.local.SettingsDataStore
+import com.paperreader.data.local.WhiteboardDao
 import com.paperreader.data.remote.MinerUClient
 import com.paperreader.data.remote.OnlinePaperClient
 import com.paperreader.data.remote.OnlineSearchSource
 import com.paperreader.domain.model.OnlinePaperItem
 import com.paperreader.ui.pdf.PdfPageRenderer
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
@@ -39,6 +41,7 @@ class DocumentRepository @Inject constructor(
     private val paperBlockDao: PaperBlockDao,
     private val inkStrokeDao: InkStrokeDao,
     private val chatMessageDao: ChatMessageDao,
+    private val whiteboardDao: WhiteboardDao,
     private val minerUClient: MinerUClient,
     private val onlinePaperClient: OnlinePaperClient,
     private val pdfPageRenderer: PdfPageRenderer,
@@ -124,6 +127,8 @@ class DocumentRepository @Inject constructor(
     suspend fun deleteDocument(docHash: String) = withContext(Dispatchers.IO) {
         chatMessageDao.clearForDoc(docHash)
         inkStrokeDao.deleteForDoc(docHash)
+        whiteboardDao.deleteAllItemsForDoc(docHash)
+        whiteboardDao.deleteAllStrokesForDoc(docHash)
         paperBlockDao.deleteForDoc(docHash)
         documentDao.deleteByHash(docHash)
         runCatching {
@@ -337,6 +342,13 @@ class DocumentRepository @Inject constructor(
         }
     }
 
+    suspend fun pauseMinerUParse(docHash: String) {
+        val doc = documentDao.getByHash(docHash) ?: return
+        if (doc.parseStatus == ParseStatus.PARSING) {
+            documentDao.updateParseStatus(docHash, ParseStatus.PAUSED, doc.mineruTaskId, System.currentTimeMillis())
+        }
+    }
+
     suspend fun parseDocumentWithMinerU(docHash: String, force: Boolean = false): Result<Int> {
         val doc = documentDao.getByHash(docHash) ?: return Result.failure(IllegalStateException("文档不存在"))
         if (!force && doc.parseStatus == ParseStatus.DONE && paperBlockDao.countForDoc(docHash) > 0) {
@@ -345,7 +357,7 @@ class DocumentRepository @Inject constructor(
 
         val settings = settingsDataStore.getSettings()
         if (!settings.isMinerUConfigured) {
-            return Result.failure(IllegalStateException("未配置 MinerU Token，请在设置页填写后点击重新解析"))
+            return Result.failure(IllegalStateException("未配置 MinerU Token，请在设置页填写后点击解析"))
         }
 
         val pdfFile = File(doc.fileUri)
@@ -353,23 +365,44 @@ class DocumentRepository @Inject constructor(
             return Result.failure(IllegalStateException("本地 PDF 源文件缺失"))
         }
 
+        val canResumeBatch = !force &&
+            doc.parseStatus == ParseStatus.PAUSED &&
+            !doc.mineruTaskId.isNullOrBlank()
+
         documentDao.updateParseStatus(docHash, ParseStatus.PARSING, doc.mineruTaskId, System.currentTimeMillis())
 
-        return runCatching {
-            val parseResult = minerUClient.parsePdf(
-                docHash = docHash,
-                pdfFile = pdfFile,
-                settings = settings,
-                onTaskCreated = { batchId ->
-                    documentDao.updateParseStatus(docHash, ParseStatus.PARSING, batchId, System.currentTimeMillis())
-                }
-            )
+        return try {
+            val parseResult = if (canResumeBatch) {
+                minerUClient.pollAndDownloadBatch(
+                    docHash = docHash,
+                    batchId = doc.mineruTaskId!!,
+                    settings = settings
+                )
+            } else {
+                minerUClient.parsePdf(
+                    docHash = docHash,
+                    pdfFile = pdfFile,
+                    settings = settings,
+                    onTaskCreated = { batchId ->
+                        documentDao.updateParseStatus(docHash, ParseStatus.PARSING, batchId, System.currentTimeMillis())
+                    }
+                )
+            }
             paperBlockDao.deleteForDoc(docHash)
             paperBlockDao.insertAll(parseResult.blocks)
             documentDao.updateParseStatus(docHash, ParseStatus.DONE, parseResult.batchId, System.currentTimeMillis())
-            parseResult.blocks.size
-        }.onFailure {
-            documentDao.updateParseStatus(docHash, ParseStatus.FAILED, doc.mineruTaskId, System.currentTimeMillis())
+            Result.success(parseResult.blocks.size)
+        } catch (ce: CancellationException) {
+            // 用户主动暂停：保留 PAUSED 状态与 mineruTaskId
+            val latest = documentDao.getByHash(docHash)
+            if (latest?.parseStatus == ParseStatus.PARSING) {
+                documentDao.updateParseStatus(docHash, ParseStatus.PAUSED, latest.mineruTaskId, System.currentTimeMillis())
+            }
+            throw ce
+        } catch (t: Throwable) {
+            val latest = documentDao.getByHash(docHash)
+            documentDao.updateParseStatus(docHash, ParseStatus.FAILED, latest?.mineruTaskId ?: doc.mineruTaskId, System.currentTimeMillis())
+            Result.failure(t)
         }
     }
 

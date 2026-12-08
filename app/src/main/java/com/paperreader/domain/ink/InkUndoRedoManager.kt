@@ -5,6 +5,10 @@ import com.paperreader.data.local.InkStrokeEntity
 sealed interface InkHistoryCommand {
     data class AddStroke(val stroke: InkStrokeEntity) : InkHistoryCommand
     data class EraseStrokes(val erasedStrokes: List<InkStrokeEntity>) : InkHistoryCommand
+    data class ReplaceStrokes(
+        val removedStrokes: List<InkStrokeEntity>,
+        val addedStrokes: List<InkStrokeEntity>
+    ) : InkHistoryCommand
 }
 
 /**

@@ -1,5 +1,6 @@
 package com.paperreader.data.repository
 
+import android.util.Base64
 import com.paperreader.data.local.BlockType
 import com.paperreader.data.local.ChatMessageDao
 import com.paperreader.data.local.ChatMessageEntity
@@ -15,6 +16,7 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import java.io.File
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -162,6 +164,85 @@ class AiRepository @Inject constructor(
             }
             previousOriginal = block.rawContent.takeLast(400)
         }
+    }
+
+    /**
+     * 自选片段即时翻译：
+     * - 若圈选区域命中了 MinerU 解析文本，直接基于文本流式翻译（附带术语表）
+     * - 若尚未进行 MinerU 解析（无文本），自动将圈选截图以多模态视觉方式发送给模型进行识别并翻译
+     */
+    suspend fun translateSnippet(
+        docHash: String,
+        rawText: String,
+        imagePath: String?,
+        onStreaming: (String) -> Unit = {}
+    ): Result<String> = runCatching {
+        val settings = settingsDataStore.getSettings()
+        val useTextMode = rawText.isNotBlank()
+        val (baseUrl, apiKey, model) = when {
+            useTextMode && settings.isTranslateConfigured ->
+                Triple(settings.translateBaseUrl, settings.translateApiKey, settings.translateModel)
+            settings.isChatConfigured ->
+                Triple(settings.chatBaseUrl, settings.chatApiKey, settings.chatModel)
+            settings.isTranslateConfigured ->
+                Triple(settings.translateBaseUrl, settings.translateApiKey, settings.translateModel)
+            else -> throw IllegalStateException("请先在设置页配置翻译或问答模型")
+        }
+
+        val glossaryJson = documentDao.getByHash(docHash)?.glossaryJson.orEmpty()
+        val systemPrompt = buildString {
+            appendLine("你是顶会级别的学术论文英译中专家。")
+            appendLine("请将用户圈选的论文片段精准翻译为地道学术中文，直接输出译文（Markdown + LaTeX 公式 `\$...\$` / `\$\$...\$\$`），不要输出多余寒暄。")
+            if (glossaryJson.isNotBlank()) {
+                appendLine("参考术语表：$glossaryJson")
+            }
+        }
+
+        val userContent = if (useTextMode) {
+            JsonPrimitive("请翻译以下论文片段：\n\n$rawText")
+        } else {
+            val file = imagePath?.let { File(it) }?.takeIf { it.exists() }
+                ?: throw IllegalStateException("未提取到所选区域的文本或截图")
+            val b64 = Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
+            buildJsonArray {
+                add(
+                    buildJsonObject {
+                        put("type", JsonPrimitive("text"))
+                        put("text", JsonPrimitive("请识别并精准翻译这张论文截图中的所有英文内容与公式（公式用 LaTeX 保留）。"))
+                    }
+                )
+                add(
+                    buildJsonObject {
+                        put("type", JsonPrimitive("image_url"))
+                        put("image_url", buildJsonObject { put("url", JsonPrimitive("data:image/png;base64,$b64")) })
+                    }
+                )
+            }
+        }
+
+        val messages = buildJsonArray {
+            add(buildJsonObject {
+                put("role", JsonPrimitive("system"))
+                put("content", JsonPrimitive(systemPrompt))
+            })
+            add(buildJsonObject {
+                put("role", JsonPrimitive("user"))
+                put("content", userContent)
+            })
+        }
+
+        val acc = StringBuilder()
+        openAiClient.streamChatCompletion(
+            baseUrl = baseUrl,
+            apiKey = apiKey,
+            model = model,
+            messages = messages,
+            temperature = 0.15
+        ).collect { chunk ->
+            acc.append(chunk)
+            onStreaming(acc.toString())
+        }
+        acc.toString().trim().ifBlank { throw IllegalStateException("模型未返回有效译文") }
     }
 
     /**

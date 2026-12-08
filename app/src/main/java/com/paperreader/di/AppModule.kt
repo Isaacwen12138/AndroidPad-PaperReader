@@ -8,6 +8,7 @@ import com.paperreader.data.local.DocumentDao
 import com.paperreader.data.local.InkStrokeDao
 import com.paperreader.data.local.PaperBlockDao
 import com.paperreader.data.local.PaperReaderDatabase
+import com.paperreader.data.local.WhiteboardDao
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -30,7 +31,7 @@ object AppModule {
             PaperReaderDatabase::class.java,
             PaperReaderDatabase.DB_NAME
         )
-            .addMigrations(PaperReaderDatabase.MIGRATION_1_2)
+            .addMigrations(PaperReaderDatabase.MIGRATION_1_2, PaperReaderDatabase.MIGRATION_2_3)
             .addCallback(PaperReaderDatabase.FTS_CALLBACK)
             .fallbackToDestructiveMigration()
             .build()
@@ -50,6 +51,9 @@ object AppModule {
 
     @Provides
     fun provideChatMessageDao(db: PaperReaderDatabase): ChatMessageDao = db.chatMessageDao()
+
+    @Provides
+    fun provideWhiteboardDao(db: PaperReaderDatabase): WhiteboardDao = db.whiteboardDao()
 
     @Provides
     @Singleton
