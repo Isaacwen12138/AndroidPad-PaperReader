@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -188,20 +189,19 @@ fun LibraryScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
-        // Top Zotero-style Library Toolbar
+        // Top Zotero-style Library Toolbar (background extends seamlessly behind status bar)
         Surface(
             tonalElevation = 3.dp,
             shadowElevation = 2.dp,
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
+            modifier = Modifier.fillMaxWidth()
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                    .statusBarsPadding()
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Icon(
                     Icons.Default.LibraryBooks,
@@ -319,18 +319,24 @@ fun LibraryScreen(
 
         HorizontalDivider()
 
-        // Main 3-Pane Zotero Layout: [Left Collections] | [Center Papers] | [Right Metadata Inspector]
-        Row(modifier = Modifier.fillMaxSize()) {
-            // 1. Left Collections & Tags Sidebar
-            Column(
-                modifier = Modifier
-                    .width(230.dp)
-                    .fillMaxHeight()
-                    .background(MaterialTheme.colorScheme.surface)
-                    .verticalScroll(rememberScrollState())
-                    .padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
+        // Main 3-Pane Responsive Zotero Layout: [Left Collections] | [Center Papers] | [Right Metadata Inspector]
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val leftWidth = (maxWidth * 0.19f).coerceIn(176.dp, 224.dp)
+            val rightWidth = (maxWidth * 0.27f).coerceIn(260.dp, 316.dp)
+            val showRightInspector = inspectedDoc != null && maxWidth >= 700.dp
+
+            Row(modifier = Modifier.fillMaxSize()) {
+                // 1. Left Collections & Tags Sidebar
+                Column(
+                    modifier = Modifier
+                        .width(leftWidth)
+                        .fillMaxHeight()
+                        .background(MaterialTheme.colorScheme.surface)
+                        .navigationBarsPadding()
+                        .verticalScroll(rememberScrollState())
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
                 Text(
                     text = "我的文库",
                     style = MaterialTheme.typography.labelMedium,
@@ -495,7 +501,7 @@ fun LibraryScreen(
             }
 
             // 3. Right Zotero Metadata & Notes Inspector
-            if (inspectedDoc != null) {
+            if (showRightInspector && inspectedDoc != null) {
                 VerticalDivider()
                 PaperInspectorPane(
                     doc = inspectedDoc,
@@ -508,9 +514,10 @@ fun LibraryScreen(
                     },
                     onDeleteRequest = { deletingDocument = inspectedDoc },
                     modifier = Modifier
-                        .width(310.dp)
+                        .width(rightWidth)
                         .fillMaxHeight()
                 )
+            }
             }
         }
     }

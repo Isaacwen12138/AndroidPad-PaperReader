@@ -6,7 +6,9 @@ import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import android.util.LruCache
+import com.paperreader.domain.model.LocalPdfMetadataHints
 import com.paperreader.domain.model.NormalizedBBox
+import com.paperreader.domain.model.PdfMetadataHeuristic
 import dagger.hilt.android.qualifiers.ApplicationContext
 import io.legere.pdfiumandroid.PdfDocument
 import io.legere.pdfiumandroid.PdfiumCore
@@ -65,6 +67,69 @@ class PdfPageRenderer @Inject constructor(
     }
 
     suspend fun getPageCount(pdfFile: File): Int = openDocument(pdfFile)
+
+    /**
+     * 参照 Zotero 机制：通过 Pdfium 读取 PDF 内嵌 Meta 与前 2 页原文文本，提取 DOI、arXiv ID 与真实标题线索
+     */
+    suspend fun extractLocalMetadataHints(
+        pdfFile: File,
+        fallbackFilename: String,
+        existingDoi: String = ""
+    ): LocalPdfMetadataHints = renderMutex.withLock {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                ensureOpenedLocked(pdfFile)
+                val doc = activePdfiumDoc
+                if (doc == null) {
+                    return@withContext PdfMetadataHeuristic.extract(
+                        embeddedTitle = null,
+                        embeddedAuthor = null,
+                        embeddedSubject = null,
+                        page1Text = "",
+                        page2Text = "",
+                        fallbackFilename = fallbackFilename,
+                        existingDoi = existingDoi
+                    )
+                }
+
+                val meta = runCatching { doc.getDocumentMeta() }.getOrNull()
+                val p1Text = extractPageTextLocked(doc, 0)
+                val p2Text = if (activePageCount > 1) extractPageTextLocked(doc, 1) else ""
+
+                PdfMetadataHeuristic.extract(
+                    embeddedTitle = meta?.title,
+                    embeddedAuthor = meta?.author,
+                    embeddedSubject = listOfNotNull(meta?.subject, meta?.keywords).joinToString(" "),
+                    page1Text = p1Text,
+                    page2Text = p2Text,
+                    fallbackFilename = fallbackFilename,
+                    existingDoi = existingDoi
+                )
+            }.getOrElse {
+                PdfMetadataHeuristic.extract(
+                    embeddedTitle = null,
+                    embeddedAuthor = null,
+                    embeddedSubject = null,
+                    page1Text = "",
+                    page2Text = "",
+                    fallbackFilename = fallbackFilename,
+                    existingDoi = existingDoi
+                )
+            }
+        }
+    }
+
+    private fun extractPageTextLocked(doc: PdfDocument, pageIdx: Int): String {
+        return runCatching {
+            val page = doc.openPage(pageIdx) ?: return@runCatching ""
+            page.use { p ->
+                p.openTextPage().use { tp ->
+                    val count = tp.textPageCountChars().coerceIn(0, 4500)
+                    if (count <= 0) "" else tp.textPageGetText(0, count).orEmpty()
+                }
+            }
+        }.getOrDefault("")
+    }
 
     suspend fun getPageSize(pdfFile: File, pageIdx: Int): PdfPageSize = renderMutex.withLock {
         withContext(Dispatchers.IO) {

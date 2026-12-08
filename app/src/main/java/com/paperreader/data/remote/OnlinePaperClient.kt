@@ -1,5 +1,6 @@
 package com.paperreader.data.remote
 
+import com.paperreader.domain.model.LocalPdfMetadataHints
 import com.paperreader.domain.model.OnlinePaperItem
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -63,39 +64,192 @@ class OnlinePaperClient @Inject constructor(
     }
 
     /**
-     * 根据标题或 DOI/arXiv ID 自动联网匹配最佳论文元信息
+     * 参照 Zotero "Retrieve Metadata for PDF" 的四级精准反查管线：
+     * 1. 若 PDF 内文/属性含 DOI -> CrossRef / OpenAlex 精确反查（100% 准确）
+     * 2. 若 PDF 内文/文件名含 arXiv ID -> arXiv id_list 精确反查，并用 OpenAlex/CrossRef 补全正式发表会议/期刊
+     * 3. 用提取出的真实首页标题/内嵌标题 -> OpenAlex + CrossRef + arXiv + Semantic Scholar 联合检索并强制校验标题相似度 >= 0.42
+     * 4. 若均未联网命中，兜底返回 PDF 本身提取出的有效标题与作者
      */
-    suspend fun lookupBestMetadata(title: String, existingDoi: String = ""): OnlinePaperItem? =
-        withContext(Dispatchers.IO) {
-            val cleanDoi = existingDoi.trim()
-            if (cleanDoi.startsWith("10.")) {
-                runCatching { fetchCrossRefByDoi(cleanDoi) }.getOrNull()?.let { return@withContext it }
-            }
-
-            val arxivIdFromInput = extractArxivId(cleanDoi).ifBlank { extractArxivId(title) }
-            if (arxivIdFromInput.isNotBlank()) {
-                runCatching { searchArxiv(arxivIdFromInput, 3) }.getOrNull()?.firstOrNull()?.let {
-                    return@withContext it
-                }
-            }
-
-            val cleanTitle = title.replace('_', ' ').replace('-', ' ').trim()
-            if (cleanTitle.isBlank()) return@withContext null
-
-            val candidates = searchPapers(cleanTitle, OnlineSearchSource.ALL)
-            if (candidates.isEmpty()) return@withContext null
-
-            val normalizedTarget = normalizeTitleForCompare(cleanTitle)
-            candidates.maxByOrNull { item ->
-                val normCand = normalizeTitleForCompare(item.title)
-                val overlap = tokenJaccard(normalizedTarget, normCand)
-                val completenessBonus = (if (item.authors.isNotBlank()) 0.08 else 0.0) +
-                    (if (item.year.isNotBlank()) 0.05 else 0.0) +
-                    (if (item.venue.isNotBlank()) 0.05 else 0.0) +
-                    (if (item.doi.isNotBlank() || item.arxivId.isNotBlank()) 0.04 else 0.0)
-                overlap + completenessBonus
+    suspend fun retrieveMetadataZoteroStyle(
+        hints: LocalPdfMetadataHints,
+        minerUTitle: String = ""
+    ): OnlinePaperItem? = withContext(Dispatchers.IO) {
+        // Priority 1: Exact DOI lookup (CrossRef -> OpenAlex)
+        if (hints.extractedDoi.isNotBlank()) {
+            val byCrossRef = runCatching { fetchCrossRefByDoi(hints.extractedDoi) }.getOrNull()
+            val byOpenAlex = runCatching { fetchOpenAlexByDoi(hints.extractedDoi) }.getOrNull()
+            if (byCrossRef != null || byOpenAlex != null) {
+                return@withContext mergeItems(byCrossRef, byOpenAlex)
             }
         }
+
+        // Priority 2: Exact arXiv ID lookup (+ OpenAlex/CrossRef enrichment if published)
+        if (hints.extractedArxivId.isNotBlank()) {
+            val arxivItem = runCatching { searchArxiv(hints.extractedArxivId, 3) }
+                .getOrNull()
+                ?.firstOrNull()
+            if (arxivItem != null) {
+                val enriched = if (arxivItem.doi.isNotBlank()) {
+                    runCatching { fetchCrossRefByDoi(arxivItem.doi) }.getOrNull()
+                        ?: runCatching { fetchOpenAlexByDoi(arxivItem.doi) }.getOrNull()
+                } else {
+                    runCatching { searchOpenAlex(arxivItem.title, 3) }
+                        .getOrNull()
+                        ?.firstOrNull { titleSimilarity(arxivItem.title, it.title) >= 0.72 }
+                }
+                return@withContext mergeItems(enriched, arxivItem)
+            }
+        }
+
+        // Priority 3: Title-based search with strict similarity verification
+        val candidateTitle = minerUTitle.trim().takeIf { it.length >= 10 }
+            ?: hints.guessedTitle.trim()
+
+        if (candidateTitle.length >= 6) {
+            val openAlexDef: Deferred<List<OnlinePaperItem>> = async {
+                runCatching { searchOpenAlex(candidateTitle, 6) }.getOrDefault(emptyList())
+            }
+            val crossRefDef: Deferred<List<OnlinePaperItem>> = async {
+                runCatching { searchCrossRef(candidateTitle, 6) }.getOrDefault(emptyList())
+            }
+            val arxivDef: Deferred<List<OnlinePaperItem>> = async {
+                runCatching { searchArxiv(candidateTitle, 6) }.getOrDefault(emptyList())
+            }
+            val s2Def: Deferred<List<OnlinePaperItem>> = async {
+                runCatching { searchSemanticScholar(candidateTitle, 5) }.getOrDefault(emptyList())
+            }
+
+            val allCandidates = deduplicateAndRank(
+                openAlexDef.await() + crossRefDef.await() + arxivDef.await() + s2Def.await()
+            )
+            val bestScored = allCandidates
+                .map { item -> item to titleSimilarity(candidateTitle, item.title) }
+                .maxByOrNull { (item, sim) ->
+                    sim + (if (item.authors.isNotBlank()) 0.04 else 0.0) +
+                        (if (item.venue.isNotBlank()) 0.03 else 0.0) +
+                        (if (item.doi.isNotBlank() || item.arxivId.isNotBlank()) 0.03 else 0.0)
+                }
+
+            if (bestScored != null && bestScored.second >= 0.42) {
+                return@withContext bestScored.first
+            }
+        }
+
+        // Priority 4: Local PDF embedded/extracted fallback (better than raw filename)
+        val localTitle = minerUTitle.ifBlank { hints.guessedTitle }
+        if (localTitle.isNotBlank() || hints.embeddedAuthor.isNotBlank()) {
+            return@withContext OnlinePaperItem(
+                id = "local_${localTitle.hashCode()}",
+                source = "PDF 内嵌解析",
+                title = localTitle,
+                authors = hints.embeddedAuthor,
+                year = "",
+                venue = "",
+                doi = hints.extractedDoi,
+                arxivId = hints.extractedArxivId,
+                abstractText = "",
+                pdfUrl = null,
+                webUrl = ""
+            )
+        }
+        null
+    }
+
+    suspend fun searchOpenAlex(query: String, limit: Int = 8): List<OnlinePaperItem> =
+        withContext(Dispatchers.IO) {
+            val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+            val url = "https://api.openalex.org/works?search=$encoded&per-page=$limit&mailto=paperreader@example.com"
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", userAgent)
+                .header("Accept", "application/json")
+                .get()
+                .build()
+
+            okHttpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("OpenAlex 查询失败 (HTTP ${resp.code})")
+                val body = resp.body?.string().orEmpty()
+                val results = json.parseToJsonElement(body).jsonObject["results"]?.jsonArray
+                    ?: return@use emptyList()
+                results.mapNotNull { parseOpenAlexWork(it.jsonObject) }
+            }
+        }
+
+    private fun fetchOpenAlexByDoi(doi: String): OnlinePaperItem? {
+        val clean = doi.trim().removePrefix("https://doi.org/").removePrefix("http://doi.org/")
+        val encoded = URLEncoder.encode("https://doi.org/$clean", "UTF-8")
+        val url = "https://api.openalex.org/works/$encoded?mailto=paperreader@example.com"
+        val req = Request.Builder().url(url).header("User-Agent", userAgent).get().build()
+        return okHttpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@use null
+            val obj = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
+            parseOpenAlexWork(obj)
+        }
+    }
+
+    private fun parseOpenAlexWork(obj: JsonObject): OnlinePaperItem? {
+        val title = obj["display_name"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?: obj["title"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?: return null
+        val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: title.hashCode().toString()
+        val year = obj["publication_year"]?.jsonPrimitive?.intOrNull?.toString().orEmpty()
+        val rawDoi = obj["doi"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            .removePrefix("https://doi.org/")
+            .removePrefix("http://doi.org/")
+            .trim()
+        val authors = obj["authorships"]?.jsonArray
+            ?.mapNotNull { it.jsonObject["author"]?.jsonObject?.get("display_name")?.jsonPrimitive?.contentOrNull?.trim() }
+            ?.take(8)
+            ?.joinToString(", ")
+            .orEmpty()
+        val primaryLoc = obj["primary_location"]?.jsonObject
+        val venue = primaryLoc?.get("source")?.jsonObject?.get("display_name")?.jsonPrimitive?.contentOrNull.orEmpty().trim()
+        val openPdf = obj["open_access"]?.jsonObject?.get("oa_url")?.jsonPrimitive?.contentOrNull
+            ?: primaryLoc?.get("pdf_url")?.jsonPrimitive?.contentOrNull
+        val citations = obj["cited_by_count"]?.jsonPrimitive?.intOrNull
+
+        return OnlinePaperItem(
+            id = "oa_${id.substringAfterLast('/')}",
+            source = "OpenAlex",
+            title = title,
+            authors = authors,
+            year = year,
+            venue = venue,
+            doi = rawDoi,
+            arxivId = "",
+            abstractText = "",
+            pdfUrl = openPdf?.takeIf { it.contains("pdf", ignoreCase = true) || it.contains("arxiv.org") },
+            webUrl = if (rawDoi.isNotBlank()) "https://doi.org/$rawDoi" else id,
+            citationCount = citations
+        )
+    }
+
+    private fun mergeItems(primary: OnlinePaperItem?, secondary: OnlinePaperItem?): OnlinePaperItem? {
+        if (primary == null) return secondary
+        if (secondary == null) return primary
+        return primary.copy(
+            title = primary.title.ifBlank { secondary.title },
+            authors = primary.authors.ifBlank { secondary.authors },
+            year = primary.year.ifBlank { secondary.year },
+            venue = if (primary.venue.isBlank() || primary.venue.startsWith("arXiv")) {
+                secondary.venue.ifBlank { primary.venue }
+            } else primary.venue,
+            doi = primary.doi.ifBlank { secondary.doi },
+            arxivId = primary.arxivId.ifBlank { secondary.arxivId },
+            abstractText = primary.abstractText.ifBlank { secondary.abstractText },
+            pdfUrl = primary.pdfUrl ?: secondary.pdfUrl,
+            citationCount = primary.citationCount ?: secondary.citationCount
+        )
+    }
+
+    private fun titleSimilarity(a: String, b: String): Double {
+        val na = normalizeTitleForCompare(a)
+        val nb = normalizeTitleForCompare(b)
+        if (na.isEmpty() || nb.isEmpty()) return 0.0
+        if (na == nb) return 1.0
+        if (na.length >= 12 && (nb.contains(na) || na.contains(nb))) return 0.90
+        return tokenJaccard(na, nb)
+    }
 
     suspend fun searchArxiv(query: String, maxResults: Int = 12): List<OnlinePaperItem> =
         withContext(Dispatchers.IO) {

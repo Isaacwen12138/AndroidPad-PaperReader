@@ -175,7 +175,15 @@ class DocumentRepository @Inject constructor(
             }
 
             val pageCount = pdfPageRenderer.openDocument(destFile).coerceAtLeast(1)
-            val cleanTitle = displayName.removeSuffix(".pdf").removeSuffix(".PDF")
+            val localHints = pdfPageRenderer.extractLocalMetadataHints(
+                pdfFile = destFile,
+                fallbackFilename = displayName
+            )
+            val cleanTitle = localHints.guessedTitle
+                .ifBlank { displayName.removeSuffix(".pdf").removeSuffix(".PDF") }
+            val initialDoi = localHints.extractedDoi.ifBlank {
+                if (localHints.extractedArxivId.isNotBlank()) "arXiv:${localHints.extractedArxivId}" else ""
+            }
             val now = System.currentTimeMillis()
             val entity = DocumentEntity(
                 docHash = docHash,
@@ -187,6 +195,8 @@ class DocumentRepository @Inject constructor(
                 glossaryJson = null,
                 lastReadPage = 0,
                 updatedAt = now,
+                authors = localHints.embeddedAuthor,
+                doi = initialDoi,
                 collectionId = targetCollectionId,
                 createdAt = now
             )
@@ -274,20 +284,40 @@ class DocumentRepository @Inject constructor(
     }
 
     /**
-     * 自动联网查询并补全本地论文的元信息（标题、作者、年份、期刊/会议、DOI/arXiv）
+     * 参照 Zotero 机制自动联网查询并补全本地论文的元信息：
+     * 先提取 PDF 内嵌 Meta 与前两页原文中的 DOI / arXiv ID / 真实主标题，再通过 CrossRef / OpenAlex / arXiv / Semantic Scholar 精确反查
      */
     suspend fun autoEnrichMetadata(docHash: String): Result<DocumentEntity> = withContext(Dispatchers.IO) {
         runCatching {
             val doc = documentDao.getByHash(docHash) ?: throw IllegalStateException("文档不存在")
+            val pdfFile = File(doc.fileUri)
+            val localHints = if (pdfFile.exists()) {
+                pdfPageRenderer.extractLocalMetadataHints(
+                    pdfFile = pdfFile,
+                    fallbackFilename = doc.title,
+                    existingDoi = doc.doi
+                )
+            } else {
+                com.paperreader.domain.model.PdfMetadataHeuristic.extract(
+                    embeddedTitle = doc.title,
+                    embeddedAuthor = doc.authors,
+                    embeddedSubject = null,
+                    page1Text = "",
+                    page2Text = "",
+                    fallbackFilename = doc.title,
+                    existingDoi = doc.doi
+                )
+            }
+
             val firstTitleBlock = paperBlockDao.getTitleBlocks(docHash).firstOrNull()?.rawContent
                 ?.replace(Regex("^#+\\s*"), "")
                 ?.trim()
-            val queryTitle = firstTitleBlock?.takeIf { it.length >= 8 } ?: doc.title
+                .orEmpty()
 
-            val matched = onlinePaperClient.lookupBestMetadata(
-                title = queryTitle,
-                existingDoi = doc.doi
-            ) ?: throw IllegalStateException("未在 arXiv / Semantic Scholar / CrossRef 找到匹配文献")
+            val matched = onlinePaperClient.retrieveMetadataZoteroStyle(
+                hints = localHints,
+                minerUTitle = firstTitleBlock
+            ) ?: throw IllegalStateException("未能识别出可匹配的 DOI / arXiv ID 或论文标题，可手动填写 DOI 后重试")
 
             val idVal = matched.doi.ifBlank {
                 if (matched.arxivId.isNotBlank()) "arXiv:${matched.arxivId}" else doc.doi

@@ -294,6 +294,11 @@ class WorkspaceViewModel @Inject constructor(
                 } else {
                     _snackbarEvents.tryEmit("已导入《${doc.title}》（共 ${doc.pageCount} 页）")
                 }
+                if (doc.authors.isBlank() || doc.year.isBlank()) {
+                    viewModelScope.launch {
+                        documentRepository.autoEnrichMetadata(doc.docHash)
+                    }
+                }
                 if (doc.parseStatus != ParseStatus.DONE && _uiState.value.settings.isMinerUConfigured) {
                     triggerMinerUParseForDoc(doc.docHash, force = false)
                 }
@@ -817,7 +822,13 @@ class WorkspaceViewModel @Inject constructor(
     // --- Layout & Settings Controls ---
 
     fun updateSplitRatio(newRatio: Float) {
-        _uiState.update { it.copy(splitRatio = newRatio.coerceIn(0.30f, 0.70f)) }
+        _uiState.update { it.copy(splitRatio = newRatio.coerceIn(0.22f, 0.78f)) }
+    }
+
+    fun adjustSplitRatioByDelta(deltaRatio: Float) {
+        _uiState.update { state ->
+            state.copy(splitRatio = (state.splitRatio + deltaRatio).coerceIn(0.22f, 0.78f))
+        }
     }
 
     fun toggleSwapPanes() {

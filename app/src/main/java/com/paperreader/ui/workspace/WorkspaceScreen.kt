@@ -1,6 +1,7 @@
 package com.paperreader.ui.workspace
 
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -63,6 +65,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -131,7 +134,13 @@ fun WorkspaceScreen(
         }
     }
 
+    // 论文阅读界面按系统返回键 / 侧滑返回时回到论文库，而不是直接退出 App
+    BackHandler(enabled = state.currentScreen == AppScreen.READER) {
+        viewModel.backToLibrary()
+    }
+
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             if (state.currentScreen == AppScreen.READER) {
@@ -187,7 +196,7 @@ fun WorkspaceScreen(
                     onStrokesErased = viewModel::onStrokesErased,
                     onNormalizedTap = viewModel::onPdfNormalizedTap,
                     onLassoCompleted = viewModel::onLassoCompleted,
-                    onUpdateSplitRatio = viewModel::updateSplitRatio,
+                    onAdjustSplitRatioDelta = viewModel::adjustSplitRatioByDelta,
                     onSelectRightTab = viewModel::selectRightTab,
                     onTranslationBlockClicked = viewModel::onTranslationBlockClicked,
                     onRetranslatePage = viewModel::retranslateCurrentPage,
@@ -238,7 +247,7 @@ private fun ReaderDualPaneContent(
     onStrokesErased: (List<String>) -> Unit,
     onNormalizedTap: (pageIdx: Int, nx: Float, ny: Float) -> Unit,
     onLassoCompleted: (pageIdx: Int, bbox: com.paperreader.domain.model.NormalizedBBox) -> Unit,
-    onUpdateSplitRatio: (Float) -> Unit,
+    onAdjustSplitRatioDelta: (Float) -> Unit,
     onSelectRightTab: (RightPaneTab) -> Unit,
     onTranslationBlockClicked: (String) -> Unit,
     onRetranslatePage: () -> Unit,
@@ -336,7 +345,7 @@ private fun ReaderDualPaneContent(
                 )
                 DraggableSplitDivider(
                     onDragDeltaPx = { dx ->
-                        onUpdateSplitRatio((state.splitRatio + dx / totalWidthPx).coerceIn(0.30f, 0.70f))
+                        onAdjustSplitRatioDelta(dx / totalWidthPx)
                     }
                 )
                 aiSection(
@@ -353,7 +362,7 @@ private fun ReaderDualPaneContent(
                 )
                 DraggableSplitDivider(
                     onDragDeltaPx = { dx ->
-                        onUpdateSplitRatio((state.splitRatio - dx / totalWidthPx).coerceIn(0.30f, 0.70f))
+                        onAdjustSplitRatioDelta(-dx / totalWidthPx)
                     }
                 )
                 pdfSection(
@@ -385,11 +394,9 @@ private fun ReaderTopToolbar(
     Surface(
         tonalElevation = 3.dp,
         shadowElevation = 2.dp,
-        modifier = Modifier
-            .fillMaxWidth()
-            .statusBarsPadding()
+        modifier = Modifier.fillMaxWidth()
     ) {
-        Column {
+        Column(modifier = Modifier.statusBarsPadding()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -677,25 +684,39 @@ private fun ParseStatusChip(status: String, onClick: () -> Unit) {
 
 @Composable
 private fun DraggableSplitDivider(onDragDeltaPx: (Float) -> Unit) {
+    val currentOnDragDelta by rememberUpdatedState(onDragDeltaPx)
+    var isDragging by remember { mutableStateOf(false) }
+
     Box(
         modifier = Modifier
             .fillMaxHeight()
-            .width(12.dp)
-            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .width(16.dp)
+            .background(
+                if (isDragging) MaterialTheme.colorScheme.primaryContainer
+                else MaterialTheme.colorScheme.surfaceVariant
+            )
             .pointerInput(Unit) {
-                detectHorizontalDragGestures { change, dragAmount ->
-                    change.consume()
-                    onDragDeltaPx(dragAmount)
-                }
+                detectHorizontalDragGestures(
+                    onDragStart = { isDragging = true },
+                    onDragEnd = { isDragging = false },
+                    onDragCancel = { isDragging = false },
+                    onHorizontalDrag = { change, dragAmount ->
+                        change.consume()
+                        currentOnDragDelta(dragAmount)
+                    }
+                )
             },
         contentAlignment = Alignment.Center
     ) {
         Box(
             modifier = Modifier
-                .width(4.dp)
-                .height(44.dp)
-                .clip(RoundedCornerShape(2.dp))
-                .background(MaterialTheme.colorScheme.outline)
+                .width(5.dp)
+                .height(if (isDragging) 64.dp else 48.dp)
+                .clip(RoundedCornerShape(3.dp))
+                .background(
+                    if (isDragging) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.outline
+                )
         )
     }
 }
